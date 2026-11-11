@@ -30,6 +30,10 @@ type OpenOptions struct {
 	Cwd             string
 	DisableMCP      bool
 	ResumeSessionID string
+	// ForkSessionID with ForkDropUserTurns > 0 opens a fork of that native session
+	// without its last ForkDropUserTurns user turns.
+	ForkSessionID     string
+	ForkDropUserTurns int
 }
 
 type Runtime struct {
@@ -57,11 +61,16 @@ func (r *Runtime) OpenSession(ctx context.Context, opts OpenOptions) (types.Sess
 		return nil, err
 	}
 
-	if strings.TrimSpace(opts.ResumeSessionID) != "" {
+	switch {
+	case strings.TrimSpace(opts.ResumeSessionID) != "":
 		if err := proc.ResumeSession(ctx, opts.SessionKey, opts.ResumeSessionID, opts.Cwd, opts.DisableMCP); err != nil {
 			return nil, err
 		}
-	} else {
+	case strings.TrimSpace(opts.ForkSessionID) != "":
+		if err := proc.ForkSession(ctx, opts.SessionKey, opts.ForkSessionID, opts.Cwd, opts.ForkDropUserTurns); err != nil {
+			return nil, err
+		}
+	default:
 		if err := proc.NewSession(ctx, opts.SessionKey, opts.RootPath, opts.DisableMCP); err != nil {
 			return nil, err
 		}

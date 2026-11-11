@@ -66,6 +66,8 @@ type CapabilitySnapshot struct {
 	SupportsSessionClose  bool
 	SupportsSessionResume bool
 	SupportsSessionTitle  bool
+	// SupportsForkDropUserTurns: session/fork honors `_meta["omp.forkDropUserTurns"]`.
+	SupportsForkDropUserTurns bool
 }
 
 type stderrHintState struct {
@@ -754,6 +756,8 @@ func (p *Process) Initialize(ctx context.Context) error {
 		SupportsSessionClose:  resp.AgentCapabilities.SessionCapabilities.Close != nil,
 		SupportsSessionResume: resp.AgentCapabilities.LoadSession,
 		SupportsSessionTitle:  resp.AgentCapabilities.Meta["omp.sessionTitle"] == true,
+		SupportsForkDropUserTurns: resp.AgentCapabilities.SessionCapabilities.Fork != nil &&
+			resp.AgentCapabilities.Meta[forkDropUserTurnsMeta] == true,
 	}
 	return nil
 }
@@ -879,6 +883,50 @@ func (p *Process) ResumeSession(ctx context.Context, sessionKey, sessionID, cwd 
 	p.sessions[sessionKey] = sess
 	p.sessionsByID[string(sess.ID)] = sess
 	p.mu.Unlock()
+	return nil
+}
+
+const forkDropUserTurnsMeta = "omp.forkDropUserTurns"
+
+// ErrForkDropUnsupported: the agent lacks the omp trailing-turn fork extension;
+// callers fall back to a fresh session.
+var ErrForkDropUnsupported = errors.New("acp agent does not support forking without trailing user turns")
+
+// ForkSession registers a fork of sourceID without its last dropUserTurns user
+// turns. MCP servers are omitted: callers only use the fork to obtain a durable
+// session id and resume it later with the normal MCP declarations.
+func (p *Process) ForkSession(ctx context.Context, sessionKey, sourceID, cwd string, dropUserTurns int) error {
+	if !p.capability.SupportsForkDropUserTurns {
+		return ErrForkDropUnsupported
+	}
+	if dropUserTurns < 1 {
+		return errors.New("fork drop user turns must be positive")
+	}
+	p.mu.Lock()
+	if _, ok := p.sessions[sessionKey]; ok {
+		p.mu.Unlock()
+		return nil
+	}
+	p.mu.Unlock()
+	resp, err := p.conn.UnstableForkSession(ctx, acp.UnstableForkSessionRequest{
+		Meta:      map[string]any{forkDropUserTurnsMeta: dropUserTurns},
+		Cwd:       cwd,
+		SessionId: acp.SessionId(strings.TrimSpace(sourceID)),
+	})
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(string(resp.SessionId)) == "" {
+		return errors.New("acp fork returned no session id")
+	}
+	sess := &sessionState{ID: resp.SessionId, cwd: cwd, modes: resp.Modes}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, ok := p.sessions[sessionKey]; ok {
+		return nil
+	}
+	p.sessions[sessionKey] = sess
+	p.sessionsByID[string(resp.SessionId)] = sess
 	return nil
 }
 

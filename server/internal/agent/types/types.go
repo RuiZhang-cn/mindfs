@@ -57,6 +57,9 @@ type ForkPointKind string
 const (
 	ForkPointClaudeMessageUUID ForkPointKind = "claude_message_uuid"
 	ForkPointCodexUserOrdinal  ForkPointKind = "codex_user_ordinal"
+	// ForkPointACPDropUserTurns forks an ACP session without its last N user turns
+	// (omp extension `omp.forkDropUserTurns`).
+	ForkPointACPDropUserTurns ForkPointKind = "acp_drop_user_turns"
 )
 
 type ResolveForkPointInput struct {
@@ -70,6 +73,7 @@ type ResolveForkPointOutput struct {
 	AgentSessionID    string
 	ClaudeMessageUUID string
 	CodexUserOrdinal  int
+	DropUserTurns     int
 }
 
 type ForkPointResolver interface {

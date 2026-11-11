@@ -1017,6 +1017,7 @@ func isMeaningfulClaudeUserText(text string) bool {
 		strings.HasPrefix(lower, "<local-command-stdout>") ||
 		strings.HasPrefix(lower, "<local-command-stderr>") ||
 		strings.HasPrefix(lower, "this session was migrated from elsewhere.") ||
+		strings.HasPrefix(lower, "your agent context is behind this mindfs session") ||
 		strings.HasPrefix(lower, "this session is being continued from a previous conversation") {
 		return false
 	}

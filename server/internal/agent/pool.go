@@ -394,21 +394,29 @@ func (p *Pool) openSession(ctx context.Context, protocol Protocol, def Definitio
 	case ProtocolACP:
 		fallthrough
 	default:
+		var forkSessionID string
+		var forkDropUserTurns int
+		if in.ForkPoint.Kind == agenttypes.ForkPointACPDropUserTurns {
+			forkSessionID = in.ForkPoint.AgentSessionID
+			forkDropUserTurns = in.ForkPoint.DropUserTurns
+		}
 		return p.acp.OpenSession(ctx, acp.OpenOptions{
-			AgentName:       in.AgentName,
-			SessionKey:      in.SessionKey,
-			Model:           in.Model,
-			Mode:            in.Mode,
-			Effort:          in.Effort,
-			RootPath:        in.RootPath,
-			Command:         def.Command,
-			Args:            def.BuildArgs(in.RootPath),
-			Env:             cloneEnv(def.Env),
-			MCPServers:      def.MCPServers,
-			MCPConfigFiles:  def.MCPConfigFiles,
-			DisableMCP:      in.DisableMCP,
-			Cwd:             def.ResolveCwd(in.RootPath),
-			ResumeSessionID: in.AgentSessionID,
+			AgentName:         in.AgentName,
+			SessionKey:        in.SessionKey,
+			Model:             in.Model,
+			Mode:              in.Mode,
+			Effort:            in.Effort,
+			RootPath:          in.RootPath,
+			Command:           def.Command,
+			Args:              def.BuildArgs(in.RootPath),
+			Env:               cloneEnv(def.Env),
+			MCPServers:        def.MCPServers,
+			MCPConfigFiles:    def.MCPConfigFiles,
+			DisableMCP:        in.DisableMCP,
+			Cwd:               def.ResolveCwd(in.RootPath),
+			ResumeSessionID:   in.AgentSessionID,
+			ForkSessionID:     forkSessionID,
+			ForkDropUserTurns: forkDropUserTurns,
 		})
 	}
 }

@@ -1472,8 +1472,15 @@ func switchReadHintPath(manager *session.Manager, sessionKey, runtimeRootAbs str
 	return filepath.ToSlash(rel)
 }
 
+// switchReadHintPrefix opens every context-recovery hint. Earlier releases used
+// legacySwitchReadHintPrefix; importers strip both from recorded prompts.
+const (
+	switchReadHintPrefix       = "Your agent context is behind this MindFS session (agent switched, history edited, or session imported);"
+	legacySwitchReadHintPrefix = "This session was migrated from elsewhere. Your context may lag behind this session;"
+)
+
 func buildSwitchReadHint(exchangeLogPath string, lines int) string {
-	return "This session was migrated from elsewhere. Your context may lag behind this session;\n" +
+	return switchReadHintPrefix + "\n" +
 		"Before replying, read the last " + strconv.Itoa(lines) + " lines from " + exchangeLogPath + " to recover context.\n" +
 		"If you still need more context, decide and read older history yourself.\n" +
 		"When continuing to read, keep each backward batch to about " + strconv.Itoa(switchContextTailLines) + " lines.\n\n" +

@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 
+	"mindfs/server/internal/agent"
 	agenttypes "mindfs/server/internal/agent/types"
 	"mindfs/server/internal/session"
 )
@@ -143,16 +145,11 @@ func (s *Service) PrepareEditedSession(ctx context.Context, in EditSessionMessag
 		}
 	}
 	if isACPAgent(pool, agentName) {
-		stagingKey := fmt.Sprintf("edit-%s-%d", in.Key, time.Now().UnixNano())
-		staged, err := pool.GetOrCreate(ctx, agenttypes.OpenSessionInput{SessionKey: stagingKey, AgentName: agentName, RootPath: runtimeRoot, Model: target.Model, Mode: target.Mode, Effort: target.Effort, PlanMode: current.PlanMode})
+		binding, err := s.prepareEditedACPBinding(ctx, m, pool, current, target, agentName, runtimeRoot)
 		if err != nil {
 			return nil, target, err
 		}
-		defer pool.Close(stagingKey)
-		if staged.SessionID() == "" {
-			return nil, target, errors.New("new ACP session returned no id")
-		}
-		nextBinding = &session.AgentBinding{Agent: agentName, AgentSessionID: staged.SessionID(), AgentCtxSeq: 0}
+		nextBinding = binding
 	}
 	updated, err := m.ReplaceHistoryBefore(ctx, in.Key, target, nextBinding)
 	if err != nil {
@@ -167,4 +164,48 @@ func (s *Service) PrepareEditedSession(ctx context.Context, in EditSessionMessag
 	pool.Close(agentPoolSessionKey(in.Key, agentName))
 	target.Agent = agentName
 	return updated, target, nil
+}
+
+// prepareEditedACPBinding forks the bound ACP session without the edited turn so
+// the agent keeps the earlier context. Agents without the omp trailing-turn fork,
+// or whose bound session has not seen the whole visible history, get a fresh
+// session that recovers context from the exchange log.
+func (s *Service) prepareEditedACPBinding(ctx context.Context, m *session.Manager, pool *agent.Pool, current *session.Session, target session.Exchange, agentName, runtimeRoot string) (*session.AgentBinding, error) {
+	kept := 0
+	for _, e := range current.Exchanges {
+		if e.Seq < target.Seq {
+			kept++
+		}
+	}
+	open := agenttypes.OpenSessionInput{AgentName: agentName, RootPath: runtimeRoot, Model: target.Model, Mode: target.Mode, Effort: target.Effort, PlanMode: current.PlanMode}
+	binding, err := m.FindAgentBinding(ctx, current.Key, agentName)
+	if err != nil {
+		return nil, err
+	}
+	if kept > 0 && binding != nil && strings.TrimSpace(binding.AgentSessionID) != "" && binding.AgentCtxSeq == contextLineCount(current.Exchanges) {
+		fork := open
+		fork.SessionKey = fmt.Sprintf("edit-%s-%d", current.Key, time.Now().UnixNano())
+		fork.ForkPoint = agenttypes.ResolveForkPointOutput{Kind: agenttypes.ForkPointACPDropUserTurns, AgentSessionID: binding.AgentSessionID, DropUserTurns: 1}
+		staged, err := pool.GetOrCreate(ctx, fork)
+		if err == nil {
+			id := strings.TrimSpace(staged.SessionID())
+			pool.Close(fork.SessionKey)
+			if id != "" {
+				return &session.AgentBinding{Agent: agentName, AgentSessionID: id, AgentCtxSeq: kept}, nil
+			}
+			err = errors.New("fork returned no session id")
+		}
+		log.Printf("[session/edit] acp_fork.fallback session=%s agent=%s source=%s err=%v", current.Key, agentName, binding.AgentSessionID, err)
+	}
+	fresh := open
+	fresh.SessionKey = fmt.Sprintf("edit-%s-%d", current.Key, time.Now().UnixNano())
+	staged, err := pool.GetOrCreate(ctx, fresh)
+	if err != nil {
+		return nil, err
+	}
+	defer pool.Close(fresh.SessionKey)
+	if staged.SessionID() == "" {
+		return nil, errors.New("new ACP session returned no id")
+	}
+	return &session.AgentBinding{Agent: agentName, AgentSessionID: staged.SessionID(), AgentCtxSeq: 0}, nil
 }
