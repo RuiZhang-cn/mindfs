@@ -265,6 +265,28 @@ func ensureTaskWorktreeExcluded(rootPath string) error {
 	return err
 }
 
+// taskSessionName prefers the task's own input so sibling task sessions stay
+// distinguishable, and the ordinary auto-naming pass can refine it. Template
+// name plus task number only remains as a fallback for stages without input.
+func taskSessionName(exec kanban.AgentStageExecution) string {
+	if name := usecase.BuildFallbackSessionName(exec.Run.Input); strings.TrimSpace(name) != "" {
+		return name
+	}
+	name := strings.TrimSpace(exec.Task.TaskTemplateName)
+	number := "#" + strconv.Itoa(exec.Task.TaskNumber)
+	if exec.Task.TaskNumber > 0 {
+		if name == "" {
+			name = number
+		} else {
+			name = name + " / " + number
+		}
+	}
+	if strings.TrimSpace(name) == "" {
+		name = usecase.BuildFallbackSessionName(exec.Prompt)
+	}
+	return name
+}
+
 func (s *AppContext) EnsureAgentSession(ctx context.Context, exec kanban.AgentStageExecution) (string, error) {
 	if strings.TrimSpace(exec.RootID) == "" {
 		return "", errors.New("root_id required")
@@ -290,18 +312,7 @@ func (s *AppContext) EnsureAgentSession(ctx context.Context, exec kanban.AgentSt
 			return strings.TrimSpace(exec.Run.SessionKey), nil
 		}
 	}
-	name := strings.TrimSpace(exec.Task.TaskTemplateName)
-	number := "#" + strconv.Itoa(exec.Task.TaskNumber)
-	if exec.Task.TaskNumber > 0 {
-		if name == "" {
-			name = number
-		} else {
-			name = name + " / " + number
-		}
-	}
-	if strings.TrimSpace(name) == "" {
-		name = usecase.BuildFallbackSessionName(exec.Prompt)
-	}
+	name := taskSessionName(exec)
 	created, err := uc.CreateSession(ctx, usecase.CreateSessionInput{
 		RootID: exec.RootID,
 		Input: session.CreateInput{

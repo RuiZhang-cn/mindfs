@@ -88,6 +88,7 @@ type Prober struct {
 	cfg           *Config
 	pool          *Pool
 	probeSessions *probeSessionStore
+	capabilities  *probeCapabilityCache
 	statuses      map[string]Status
 	mu            sync.RWMutex
 	inFlight      map[string]struct{} // per-agent probe 去重，mu 保护
@@ -104,10 +105,15 @@ func NewProber(cfg *Config, pool *Pool, probeInterval time.Duration) *Prober {
 	if err != nil {
 		log.Printf("[agent/probe] probe_session_store.init_error err=%v", err)
 	}
+	return newProber(cfg, pool, probeInterval, probeSessions, loadProbeCapabilityCache())
+}
+
+func newProber(cfg *Config, pool *Pool, probeInterval time.Duration, probeSessions *probeSessionStore, capabilities *probeCapabilityCache) *Prober {
 	p := &Prober{
 		cfg:           cfg,
 		pool:          pool,
 		probeSessions: probeSessions,
+		capabilities:  capabilities,
 		statuses:      make(map[string]Status),
 		inFlight:      make(map[string]struct{}),
 		probeInterval: probeInterval,
@@ -117,7 +123,11 @@ func NewProber(cfg *Config, pool *Pool, probeInterval time.Duration) *Prober {
 	if cfg != nil {
 		now := time.Now().UTC()
 		for _, def := range cfg.Agents {
-			p.statuses[def.Name] = normalizeStatus(probeInstallStatus(def.Name, def, now))
+			status := normalizeStatus(probeInstallStatus(def.Name, def, now))
+			if cached, ok := p.capabilities.Get(def.Name); ok {
+				status = applyCachedCapabilities(status, cached, def)
+			}
+			p.statuses[def.Name] = status
 		}
 	}
 	return p
@@ -311,6 +321,9 @@ func (p *Prober) UpdateConfig(ctx context.Context, cfg *Config) {
 			continue
 		}
 		status := normalizeStatus(probeInstallStatus(def.Name, def, now))
+		if cached, ok := p.capabilities.Get(def.Name); ok {
+			status = applyCachedCapabilities(status, cached, def)
+		}
 		p.statuses[def.Name] = status
 		if status.Installed {
 			installed = append(installed, def)
@@ -756,6 +769,8 @@ func (p *Prober) setStatus(status Status) {
 	p.statuses[status.Name] = status
 	listeners := append([]func(Status){}, p.listeners...)
 	p.mu.Unlock()
+
+	p.persistCapabilities(status)
 
 	if hadPrev && !statusChanged(prev, status) {
 		return
