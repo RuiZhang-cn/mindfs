@@ -2352,6 +2352,9 @@ func TestCancelSessionTurnCancelsTransientActiveTurn(t *testing.T) {
 	setActiveTurnSession(root.ID, sessionKey, fakeSession)
 	defer unregisterActiveTurn(root.ID, sessionKey)
 
+	if activeTurnCanceledByUser(root.ID, sessionKey) {
+		t.Fatal("turn marked as user-canceled before any cancel")
+	}
 	if err := service.CancelSessionTurn(context.Background(), CancelSessionTurnInput{
 		RootID: root.ID,
 		Key:    sessionKey,
@@ -2360,6 +2363,9 @@ func TestCancelSessionTurnCancelsTransientActiveTurn(t *testing.T) {
 	}
 	if turnCtx.Err() == nil {
 		t.Fatal("expected transient turn context to be canceled")
+	}
+	if !activeTurnCanceledByUser(root.ID, sessionKey) {
+		t.Fatal("explicit cancel did not mark the turn as user-canceled")
 	}
 	if fakeSession.cancelCalls != 1 {
 		t.Fatalf("CancelCurrentTurn calls = %d, want 1", fakeSession.cancelCalls)

@@ -1097,12 +1097,31 @@ func cancelActiveSessionTurn(rootID, sessionKey string) {
 	if active == nil {
 		return
 	}
+	markActiveTurnCanceledByUser(rootID, sessionKey)
 	active.cancel()
 	if active.session != nil {
 		if err := active.session.CancelCurrentTurn(); err != nil {
 			log.Printf("[session] turn.cancel.error root=%s session=%s err=%v", rootID, sessionKey, err)
 		}
 	}
+}
+
+func markActiveTurnCanceledByUser(rootID, sessionKey string) {
+	activeTurnsMu.Lock()
+	defer activeTurnsMu.Unlock()
+	if state := activeTurns[activeTurnKey(rootID, sessionKey)]; state != nil {
+		state.canceledByUser = true
+	}
+}
+
+// activeTurnCanceledByUser reports whether the running turn was stopped by an
+// explicit cancel (the user's stop button, a kanban cancel) rather than by a
+// disconnect or a runtime failure.
+func activeTurnCanceledByUser(rootID, sessionKey string) bool {
+	activeTurnsMu.Lock()
+	defer activeTurnsMu.Unlock()
+	state := activeTurns[activeTurnKey(rootID, sessionKey)]
+	return state != nil && state.canceledByUser
 }
 
 type DetachSessionInput struct {
@@ -1250,6 +1269,7 @@ type SendMessageInput struct {
 	ClientCtx              ClientContext
 	OnStart                func(MessageStart)
 	OnUpdate               func(agenttypes.Event)
+	OnUserCanceled         func()
 	OnSubSessionCreated    func(*session.Session)
 	OnSubSessionUpdate     func(sessionKey string, update agenttypes.Event)
 	OnAgentDefaultsChanged func(agentName string)
@@ -1371,8 +1391,9 @@ var (
 )
 
 type activeTurnState struct {
-	cancel  context.CancelFunc
-	session agenttypes.Session
+	cancel         context.CancelFunc
+	session        agenttypes.Session
+	canceledByUser bool
 }
 
 func getSessionSendLock(sessionKey string) *sync.Mutex {
@@ -2508,6 +2529,10 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 	}
 	flushThought()
 	claudeSubagents.FinishAll()
+	if in.OnUserCanceled != nil && (sendErr == nil || isCanceledTurnError(sendErr)) &&
+		activeTurnCanceledByUser(in.RootID, current.Key) {
+		in.OnUserCanceled()
+	}
 	if sendErr != nil && !isCanceledTurnError(sendErr) {
 		log.Printf("[session] turn.send.error root=%s session=%s agent=%s err=%v", in.RootID, current.Key, in.Agent, sendErr)
 	}
@@ -4022,6 +4047,7 @@ func (s *Service) CancelSessionTurn(ctx context.Context, in CancelSessionTurnInp
 		if active == nil {
 			return nil
 		}
+		markActiveTurnCanceledByUser(in.RootID, key)
 		active.cancel()
 		if active.session != nil {
 			if err := active.session.CancelCurrentTurn(); err != nil {
@@ -4038,6 +4064,7 @@ func (s *Service) CancelSessionTurn(ctx context.Context, in CancelSessionTurnInp
 	if active == nil {
 		return nil
 	}
+	markActiveTurnCanceledByUser(in.RootID, current.Key)
 	if active.session != nil {
 		// Let the runtime emit its own turn boundary after interrupt. Canceling
 		// turnCtx first can dequeue the current waiter, so a late ResultMessage

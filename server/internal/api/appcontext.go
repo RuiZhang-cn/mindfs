@@ -21,6 +21,7 @@ import (
 	"mindfs/server/internal/githubimport"
 	"mindfs/server/internal/gitview"
 	"mindfs/server/internal/kanban"
+	"mindfs/server/internal/llmstat"
 	"mindfs/server/internal/notify"
 	"mindfs/server/internal/notifyscript"
 	"mindfs/server/internal/preferences"
@@ -51,6 +52,7 @@ type AppContext struct {
 	Prefs     *preferences.Store
 	Scheduled *scheduled.Service
 	Kanban    *kanban.Service
+	LLMUsage  *llmstat.Store
 
 	mu                       sync.RWMutex
 	sessionWorktreeMu        sync.Mutex
@@ -334,6 +336,7 @@ func (s *AppContext) RunAgentStage(ctx context.Context, exec kanban.AgentStageEx
 	updateTracker := newTurnUpdateTracker()
 	planMode := exec.Stage.PlanMode
 	userTimestamp := time.Now().UTC()
+	var userCanceled bool
 	err := uc.SendMessage(ctx, usecase.SendMessageInput{
 		RootID:          exec.RootID,
 		RuntimeRootPath: exec.RuntimeRootPath,
@@ -357,6 +360,9 @@ func (s *AppContext) RunAgentStage(ctx context.Context, exec kanban.AgentStageEx
 		OnAgentDefaultsChanged: func(agentName string) {
 			s.BroadcastAgentStatusChanged(agentName)
 		},
+		OnUserCanceled: func() {
+			userCanceled = true
+		},
 		OnSubSessionCreated: func(created *session.Session) {
 			s.BroadcastSessionMetaUpdated(exec.RootID, created)
 			if created != nil {
@@ -378,7 +384,11 @@ func (s *AppContext) RunAgentStage(ctx context.Context, exec kanban.AgentStageEx
 	if ok := updateTracker.WaitIdle(ctx, sessionDoneSettleWindow, sessionDoneMaxWait); !ok {
 		log.Printf("[kanban] session.done.wait_timeout root=%s session=%s task=%s", exec.RootID, sessionKey, exec.Task.ID)
 	}
-	s.BroadcastSessionDone(exec.RootID, sessionKey, "")
+	if userCanceled {
+		s.BroadcastSessionDoneQuiet(exec.RootID, sessionKey, "")
+	} else {
+		s.BroadcastSessionDone(exec.RootID, sessionKey, "")
+	}
 	return err
 }
 
@@ -517,6 +527,11 @@ func (s *AppContext) ReleaseFileWatcher(rootID, sessionKey string) {
 
 func (s *AppContext) GetAgentPool() *agent.Pool {
 	return s.Agents
+}
+
+// GetLLMUsage returns the aggregated LLM usage store, or nil when disabled.
+func (s *AppContext) GetLLMUsage() *llmstat.Store {
+	return s.LLMUsage
 }
 
 func (s *AppContext) GetPreferences() *preferences.Store {
@@ -918,9 +933,22 @@ func (s *AppContext) UpdateTaskSessionErrorForSession(rootID, sessionKey, messag
 }
 
 func (s *AppContext) BroadcastSessionDone(rootID, sessionKey, requestID string) {
+	s.broadcastSessionDone(rootID, sessionKey, requestID, true)
+}
+
+// BroadcastSessionDoneQuiet finishes a session turn on the stream and in the
+// kanban scheduler without the session.done notification: a turn the user
+// aborted on purpose is not a finished reply worth pushing to their phone.
+func (s *AppContext) BroadcastSessionDoneQuiet(rootID, sessionKey, requestID string) {
+	s.broadcastSessionDone(rootID, sessionKey, requestID, false)
+}
+
+func (s *AppContext) broadcastSessionDone(rootID, sessionKey, requestID string, notify bool) {
 	hub := s.GetSessionStreamHub()
 	pending := hub.PendingSessionSnapshot(sessionKey)
-	s.notifySessionDone(rootID, sessionKey, requestID, pending)
+	if notify {
+		s.notifySessionDone(rootID, sessionKey, requestID, pending)
+	}
 	hub.ClearSessionPending(sessionKey)
 	hub.BroadcastSessionDone(rootID, sessionKey, requestID)
 	if service, err := s.GetKanbanService(); err == nil {

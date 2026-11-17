@@ -913,6 +913,7 @@ func (h *WSHandler) runSessionMessage(job sessionMessageJob) {
 		return tracker
 	}
 
+	var userCanceled bool
 	err := uc.SendMessage(msgCtx, usecase.SendMessageInput{
 		RootID:          rootID,
 		RuntimeRootPath: job.RuntimeRootPath,
@@ -945,6 +946,9 @@ func (h *WSHandler) runSessionMessage(job sessionMessageJob) {
 		},
 		OnAgentDefaultsChanged: func(agentName string) {
 			h.AppContext.BroadcastAgentStatusChanged(agentName)
+		},
+		OnUserCanceled: func() {
+			userCanceled = true
 		},
 		OnSubSessionCreated: func(created *session.Session) {
 			h.broadcastSessionMetaUpdated(rootID, created)
@@ -983,7 +987,11 @@ func (h *WSHandler) runSessionMessage(job sessionMessageJob) {
 		log.Printf("[ws] session.done.wait_timeout root=%s session=%s request=%s", rootID, key, requestID)
 	}
 	log.Printf("[ws] session.done root=%s session=%s request=%s", rootID, key, requestID)
-	h.AppContext.BroadcastSessionDone(rootID, key, requestID)
+	if userCanceled {
+		h.AppContext.BroadcastSessionDoneQuiet(rootID, key, requestID)
+	} else {
+		h.AppContext.BroadcastSessionDone(rootID, key, requestID)
+	}
 	h.startNextQueuedSessionMessage(rootID, key)
 }
 
