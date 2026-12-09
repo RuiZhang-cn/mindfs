@@ -313,6 +313,7 @@ func (s *session) SubscribeThreadEvents(ctx context.Context) error {
 
 func (s *session) handleStreamedEvents(events <-chan codexsdk.ThreadEvent) error {
 	textByID := map[string]string{}
+	emittedAsyncQuestions := make(map[string]struct{})
 	for event := range events {
 		raw, _ := json.Marshal(event)
 		switch e := event.(type) {
@@ -333,7 +334,11 @@ func (s *session) handleStreamedEvents(events <-chan codexsdk.ThreadEvent) error
 			continue
 		case *codexsdk.ItemStartedEvent:
 			s.logRawToolItem(e.Item)
-			if _, ok := e.Item.(*codexsdk.AgentMessageItem); ok {
+			if message, ok := e.Item.(*codexsdk.AgentMessageItem); ok {
+				if toolCall, ok := s.codexAsyncAskUserToolCall(message); ok {
+					emittedAsyncQuestions[message.ID] = struct{}{}
+					s.emit(types.Event{Type: types.EventTypeToolCall, SessionID: s.SessionID(), Data: toolCall})
+				}
 				continue
 			}
 			if s.handleNonToolItem(e.Item, true) {
@@ -346,6 +351,9 @@ func (s *session) handleStreamedEvents(events <-chan codexsdk.ThreadEvent) error
 			logUnhandledEvent(s.sessionKey, "item.started", raw)
 		case *codexsdk.ItemUpdatedEvent:
 			s.logRawToolItem(e.Item)
+			if message, ok := e.Item.(*codexsdk.AgentMessageItem); ok && isCodexAsyncQuestionMessage(message) {
+				continue
+			}
 			if toolCall, ok := mapToolItem(e.Item, false); ok {
 				s.emit(types.Event{Type: types.EventTypeToolUpdate, SessionID: s.SessionID(), Data: toolCall})
 				continue
@@ -361,6 +369,14 @@ func (s *session) handleStreamedEvents(events <-chan codexsdk.ThreadEvent) error
 			s.emitMessageDelta(msg, textByID)
 		case *codexsdk.ItemCompletedEvent:
 			s.logRawToolItem(e.Item)
+			if message, ok := e.Item.(*codexsdk.AgentMessageItem); ok && isCodexAsyncQuestionMessage(message) {
+				if _, emitted := emittedAsyncQuestions[message.ID]; !emitted {
+					if toolCall, ok := s.codexAsyncAskUserToolCall(message); ok {
+						s.emit(types.Event{Type: types.EventTypeToolCall, SessionID: s.SessionID(), Data: toolCall})
+					}
+				}
+				continue
+			}
 			if toolCall, ok := mapToolItem(e.Item, false); ok {
 				s.emit(types.Event{Type: types.EventTypeToolUpdate, SessionID: s.SessionID(), Data: toolCall})
 				continue
@@ -409,6 +425,47 @@ func (s *session) handleStreamedEvents(events <-chan codexsdk.ThreadEvent) error
 		}
 	}
 	return nil
+}
+
+func isCodexAsyncQuestionMessage(message *codexsdk.AgentMessageItem) bool {
+	return message != nil && strings.EqualFold(strings.TrimSpace(message.Delivery), "async") && len(message.Questions) > 0
+}
+
+func (s *session) codexAsyncAskUserToolCall(message *codexsdk.AgentMessageItem) (types.ToolCall, bool) {
+	if !isCodexAsyncQuestionMessage(message) {
+		return types.ToolCall{}, false
+	}
+	callID := strings.TrimSpace(message.ID)
+	if callID == "" {
+		return types.ToolCall{}, false
+	}
+	questions := append([]codexsdk.AsyncUserInputQuestion(nil), message.Questions...)
+	cardQuestions := make([]types.AskUserQuestionItem, 0, len(questions))
+	for _, question := range questions {
+		options := make([]types.AskUserQuestionOption, 0, len(question.Options))
+		for _, option := range question.Options {
+			options = append(options, types.AskUserQuestionOption{Label: option})
+		}
+		cardQuestions = append(cardQuestions, types.AskUserQuestionItem{
+			Question: strings.TrimSpace(question.Title),
+			Options:  options,
+		})
+	}
+	raw, _ := json.Marshal(map[string]any{"questions": cardQuestions})
+	return types.ToolCall{
+		CallID:  callID,
+		Title:   strings.TrimSpace(questions[0].Title),
+		Status:  "running",
+		Kind:    types.ToolKindAskUser,
+		RawType: "request_user_input_async",
+		Meta: map[string]any{
+			"toolUseId": callID,
+			"questions": cardQuestions,
+			"rawType":   "request_user_input_async",
+			"async":     true,
+			"input":     strings.TrimSpace(string(raw)),
+		},
+	}, true
 }
 
 func (s *session) handleNonToolItem(item codexsdk.ThreadItem, started bool) bool {
@@ -1345,12 +1402,19 @@ func mapToolItem(item codexsdk.ThreadItem, started bool) (types.ToolCall, bool) 
 			"server":  v.Server,
 			"tool":    v.Tool,
 		}
+		title := firstNonEmpty(v.Tool, "mcp_tool")
+		content := errorContent(v.Error)
+		if v.Server == "cua_repl" && v.Tool == "js" {
+			args := importedCodexInputObject(v.Arguments)
+			title = firstNonEmpty(asString(args["title"]), title)
+			content = codexJavaScriptContent(asString(args["code"]), v.Result, v.Error)
+		}
 		return types.ToolCall{
 			CallID:  v.ID,
-			Title:   firstNonEmpty(v.Tool, "mcp_tool"),
+			Title:   title,
 			Status:  status,
 			Kind:    types.ToolKindOther,
-			Content: errorContent(v.Error),
+			Content: content,
 			RawType: "mcpToolCall",
 			Meta:    meta,
 		}, true
@@ -1639,6 +1703,58 @@ func isToolItem(item codexsdk.ThreadItem) bool {
 	default:
 		return false
 	}
+}
+
+func codexJavaScriptContent(code string, result *codexsdk.McpToolCallResult, callError *codexsdk.McpToolCallError) []types.ToolCallContentItem {
+	var content []types.ToolCallContentItem
+	appendBlock := func(language, value string) {
+		if strings.TrimSpace(value) == "" {
+			return
+		}
+		fence := "~~~"
+		for strings.Contains(value, fence) {
+			fence += "~"
+		}
+		content = append(content, types.ToolCallContentItem{
+			Type: "text",
+			Text: fence + language + "\n" + value + "\n" + fence,
+		})
+	}
+	appendResult := func(value any) {
+		if value == nil {
+			return
+		}
+		if block, ok := value.(map[string]any); ok && block["type"] == "text" {
+			value = block["text"]
+		}
+		if plain, ok := value.(string); ok {
+			appendBlock("text", plain)
+		} else if value != nil {
+			if encoded, err := json.MarshalIndent(value, "", "  "); err == nil {
+				appendBlock("json", string(encoded))
+			}
+		}
+	}
+
+	appendBlock("js", code)
+	if result != nil {
+		if blocks, ok := result.Content.([]any); ok {
+			for _, block := range blocks {
+				appendResult(block)
+			}
+		} else {
+			appendResult(result.Content)
+		}
+		if result.StructuredContent != nil {
+			if encoded, err := json.MarshalIndent(result.StructuredContent, "", "  "); err == nil {
+				appendBlock("json", string(encoded))
+			}
+		}
+	}
+	if callError != nil {
+		appendBlock("text", callError.Message)
+	}
+	return content
 }
 
 func errorContent(err *codexsdk.McpToolCallError) []types.ToolCallContentItem {

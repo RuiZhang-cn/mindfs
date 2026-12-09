@@ -87,6 +87,50 @@ func TestSessionCloseWaitsForUnloadAcrossPages(t *testing.T) {
 	}
 }
 
+func TestHandleStreamedEventsEmitsAsyncQuestionAsAskUserCard(t *testing.T) {
+	s := &session{}
+	var updates []agenttypes.Event
+	s.OnUpdate(func(event agenttypes.Event) {
+		updates = append(updates, event)
+	})
+	events := make(chan codextypes.ThreadEvent, 3)
+	message := &codextypes.AgentMessageItem{
+		ID:       "async-question-1",
+		Type:     "agentMessage",
+		Text:     "Choose one?\n- First\n- Second",
+		Delivery: "async",
+		Questions: []codextypes.AsyncUserInputQuestion{{
+			Title:   "Choose one?",
+			Options: []string{"First", "Second"},
+		}},
+	}
+	events <- &codextypes.ItemStartedEvent{Type: "item.started", Item: message}
+	events <- &codextypes.ItemUpdatedEvent{Type: "item.updated", Item: message}
+	events <- &codextypes.ItemCompletedEvent{Type: "item.completed", Item: message}
+	close(events)
+
+	if err := s.handleStreamedEvents(events); err != nil {
+		t.Fatalf("handleStreamedEvents returned error: %v", err)
+	}
+	if len(updates) != 1 {
+		t.Fatalf("got %d updates, want exactly one ask-user card", len(updates))
+	}
+	if updates[0].Type != agenttypes.EventTypeToolCall {
+		t.Fatalf("event type = %q, want tool_call", updates[0].Type)
+	}
+	toolCall, ok := updates[0].Data.(agenttypes.ToolCall)
+	if !ok {
+		t.Fatalf("event data has type %T, want ToolCall", updates[0].Data)
+	}
+	if toolCall.Kind != agenttypes.ToolKindAskUser || toolCall.RawType != "request_user_input_async" {
+		t.Fatalf("tool call = %#v", toolCall)
+	}
+	questions, ok := toolCall.Meta["questions"].([]agenttypes.AskUserQuestionItem)
+	if !ok || len(questions) != 1 || questions[0].Question != "Choose one?" || len(questions[0].Options) != 2 {
+		t.Fatalf("card questions = %#v", toolCall.Meta["questions"])
+	}
+}
+
 func TestSessionCloseRequiresConfirmedUnload(t *testing.T) {
 	for _, tc := range []struct {
 		name, status, loaded, wantErr string
@@ -264,6 +308,60 @@ func TestHandleRawEventTurnPlanUpdatedEmitsTodoUpdate(t *testing.T) {
 	}
 	if len(todo.Items) != 3 || todo.Items[0].Status != "in_progress" || todo.Items[2].Status != "completed" {
 		t.Fatalf("todo = %#v", todo)
+	}
+}
+
+func TestMapJavaScriptToolCall(t *testing.T) {
+	tests := []struct {
+		name       string
+		raw        string
+		wantStatus string
+		wantParts  []string
+	}{
+		{
+			name:       "text result",
+			raw:        `{"id":"js-1","server":"cua_repl","tool":"js","arguments":{"code":"await cua.getState();","title":"查看浏览器"},"result":{"content":[{"type":"text","text":"browser ready"}]},"status":"completed"}`,
+			wantStatus: "complete",
+			wantParts:  []string{"~~~js\nawait cua.getState();\n~~~", "~~~text\nbrowser ready\n~~~"},
+		},
+		{
+			name:       "structured result",
+			raw:        `{"id":"js-1","server":"cua_repl","tool":"js","arguments":{"code":"getState()","title":"查看浏览器"},"result":{"content":"ok","structuredContent":{"ready":true}},"status":"completed"}`,
+			wantStatus: "complete",
+			wantParts:  []string{"~~~js\ngetState()\n~~~", "~~~text\nok\n~~~", "~~~json\n{\n  \"ready\": true\n}\n~~~"},
+		},
+		{
+			name:       "failure",
+			raw:        `{"id":"js-1","server":"cua_repl","tool":"js","arguments":{"code":"throw Error()","title":"查看浏览器"},"error":{"message":"execution failed"},"status":"failed"}`,
+			wantStatus: "failed",
+			wantParts:  []string{"~~~js\nthrow Error()\n~~~", "~~~text\nexecution failed\n~~~"},
+		},
+		{
+			name:       "running with embedded fence",
+			raw:        `{"id":"js-1","server":"cua_repl","tool":"js","arguments":{"code":"console.log('~~~')","title":"查看浏览器"},"status":"inProgress"}`,
+			wantStatus: "running",
+			wantParts:  []string{"~~~~js\nconsole.log('~~~')\n~~~~"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var item codexsdk.McpToolCallItem
+			if err := json.Unmarshal([]byte(tt.raw), &item); err != nil {
+				t.Fatal(err)
+			}
+			got, ok := mapToolItem(&item, false)
+			if !ok || got.Title != "查看浏览器" || got.Status != tt.wantStatus || got.CallID != "js-1" {
+				t.Fatalf("tool call = %#v", got)
+			}
+			if len(got.Content) != len(tt.wantParts) {
+				t.Fatalf("content = %#v", got.Content)
+			}
+			for i, want := range tt.wantParts {
+				if got.Content[i].Type != "text" || got.Content[i].Text != want {
+					t.Fatalf("content[%d] = %#v, want %q", i, got.Content[i], want)
+				}
+			}
+		})
 	}
 }
 

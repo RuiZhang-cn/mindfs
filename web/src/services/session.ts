@@ -351,7 +351,7 @@ class SessionService {
   private openingSocket = false;
   private reconnectDelayMs = 1000;
   private fastReconnectUntil = 0;
-  private rootId: string | null = null;
+  private connectionEnabled = false;
   private hasConnected = false;
   private readonly clientId = this.generateClientId();
   private readonly maxReconnectDelayMs = 30000;
@@ -404,8 +404,8 @@ class SessionService {
     return wsURL("/ws", params);
   }
 
-  connect(rootId: string) {
-    this.rootId = rootId;
+  connect() {
+    this.connectionEnabled = true;
     if (this.ws?.readyState === WebSocket.OPEN) {
       this.emit({ type: this.hasConnected ? "ws.reconnected" : "ws.connected" });
       this.hasConnected = true;
@@ -445,7 +445,7 @@ class SessionService {
       this.scheduleReconnect();
       return;
     }
-    if (!this.rootId || this.ws) {
+    if (!this.connectionEnabled || this.ws) {
       this.openingSocket = false;
       return;
     }
@@ -519,7 +519,7 @@ class SessionService {
   }
 
   disconnect() {
-    this.rootId = null;
+    this.connectionEnabled = false;
     this.clearReconnectTimer();
     this.clearConnectTimeout();
     this.clearProbe();
@@ -560,7 +560,7 @@ class SessionService {
   }
 
   private scheduleLifecycleCheck() {
-    if (!this.rootId) return;
+    if (!this.connectionEnabled) return;
     this.clearLifecycleCheck();
     this.lifecycleCheckTimer = window.setTimeout(() => {
       this.lifecycleCheckTimer = null;
@@ -584,7 +584,7 @@ class SessionService {
   }
 
   private ensureConnection() {
-    if (!this.rootId) return;
+    if (!this.connectionEnabled) return;
     if (!this.ws || this.ws.readyState >= WebSocket.CLOSING) {
       this.reconnectNow();
       return;
@@ -602,7 +602,7 @@ class SessionService {
   }
 
   private ensureReconnectLoop() {
-    if (!this.rootId) return;
+    if (!this.connectionEnabled) return;
     if (!this.ws || this.ws.readyState >= WebSocket.CLOSING) {
       this.reconnectNow();
       return;
@@ -617,18 +617,17 @@ class SessionService {
   }
 
   private reconnectNow() {
-    if (!this.rootId) return;
-    const rootId = this.rootId;
+    if (!this.connectionEnabled) return;
     this.clearReconnectTimer();
     this.clearProbe();
     this.closeSocket();
     this.reconnectDelayMs = 1000;
     this.fastReconnectUntil = Date.now() + this.fastReconnectWindowMs;
-    this.connect(rootId);
+    this.connect();
   }
 
   private probeConnection() {
-    if (!this.rootId || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+    if (!this.connectionEnabled || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
       this.reconnectNow();
       return;
     }
@@ -694,7 +693,7 @@ class SessionService {
   }
 
   private scheduleReconnect() {
-    if (!this.rootId) return;
+    if (!this.connectionEnabled) return;
     if (this.reconnectTimer) return;
     const isFastReconnect = Date.now() < this.fastReconnectUntil;
     const delay = isFastReconnect
@@ -708,8 +707,8 @@ class SessionService {
     }
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
-      if (this.rootId) {
-        this.connect(this.rootId);
+      if (this.connectionEnabled) {
+        this.connect();
       }
     }, delay);
   }

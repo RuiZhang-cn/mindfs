@@ -9382,7 +9382,8 @@ export function App({ onGoHome }: AppProps) {
 
   useEffect(() => {
     if (!currentRootId) return;
-    sessionService.connect(currentRootId);
+    // Reuse the early connection and replay session state for the selected root.
+    sessionService.connect();
   }, [currentRootId]);
 
   useEffect(() => {
@@ -9422,7 +9423,6 @@ export function App({ onGoHome }: AppProps) {
   }, [currentRootId, refreshGitHistory, refreshGitStatus]);
 
   useEffect(() => {
-    if (!currentRootId) return;
     let cancelled = false;
     const reloadSessionForReplay = async (
       rootID: string,
@@ -10066,8 +10066,8 @@ export function App({ onGoHome }: AppProps) {
           break;
         case "ws.connected":
           setStatus("connected");
-          void refreshManagedRoots();
           if (currentRootIdRef.current) {
+            void refreshManagedRoots();
             const newest = sessionsRef.current[0]?.updated_at || "";
             void loadSessionsForRoot(
               currentRootIdRef.current,
@@ -10085,8 +10085,8 @@ export function App({ onGoHome }: AppProps) {
           break;
         case "ws.reconnected":
           setStatus("connected");
-          void refreshManagedRoots();
           if (currentRootIdRef.current) {
+            void refreshManagedRoots();
             const newest = sessionsRef.current[0]?.updated_at || "";
             void loadSessionsForRoot(
               currentRootIdRef.current,
@@ -10100,7 +10100,7 @@ export function App({ onGoHome }: AppProps) {
           replayTargetsForAllRoots();
           break;
         case "ws.closed":
-          setStatus(currentRootIdRef.current ? "reconnecting" : "disconnected");
+          setStatus("reconnecting");
           void handleRelayWebSocketClosed();
           break;
         case "root.changed":
@@ -10853,7 +10853,9 @@ export function App({ onGoHome }: AppProps) {
         }
       }
     });
-    void loadSessionsForRoot(currentRootId, { replace: true });
+    if (currentRootId) {
+      void loadSessionsForRoot(currentRootId, { replace: true });
+    }
     return () => {
       cancelled = true;
       unsubscribeEvents();
@@ -10950,6 +10952,9 @@ export function App({ onGoHome }: AppProps) {
           didInitRef.current = false;
           return;
         }
+        if (cancelled) return;
+        // The socket is node-wide; project discovery must not delay connecting.
+        sessionService.connect();
         const dirs = await loadManagedRootPayloads();
         if (!dirs) {
           return;
