@@ -221,6 +221,12 @@ export async function restartAgent(agent: string): Promise<{ restarting: boolean
   });
 }
 
+export async function restartMindFS(): Promise<void> {
+  await protectedJSON<{ restarting: boolean }>(appPath("/api/app/restart"), {
+    method: "POST",
+  });
+}
+
 export async function fetchShells(force = false): Promise<ShellStatus[]> {
   const data = await fetchAgentRuntime(force);
   return data.shells;

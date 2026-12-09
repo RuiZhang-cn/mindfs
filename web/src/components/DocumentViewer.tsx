@@ -1,4 +1,4 @@
-import React, { memo, useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { fetchProofProtectedBlob } from "../services/file";
 import { useI18n } from "../i18n";
 import type { DocumentPreviewKind } from "../services/documentPreview";

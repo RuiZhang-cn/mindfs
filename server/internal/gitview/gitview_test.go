@@ -168,3 +168,20 @@ func runTestGit(t *testing.T, root string, args ...string) string {
 	}
 	return string(out)
 }
+
+func TestGitProbeMissIsCached(t *testing.T) {
+	dir := t.TempDir()
+	gitProbeMisses.Delete(dir)
+
+	if _, err := runGit(context.Background(), dir, "rev-parse", "--show-toplevel"); err == nil || !isNotRepoError(err) {
+		t.Fatalf("first probe: err = %v, want not-a-repo error", err)
+	}
+	if !gitProbeMissed(dir) {
+		t.Fatal("probe miss was not cached")
+	}
+
+	// The cached miss must keep the caller contract: still a not-a-repo error.
+	if _, err := runGit(context.Background(), dir, "rev-parse", "--show-toplevel"); err == nil || !isNotRepoError(err) {
+		t.Fatalf("cached probe: err = %v, want not-a-repo error", err)
+	}
+}

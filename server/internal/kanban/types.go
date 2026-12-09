@@ -157,12 +157,24 @@ type WorktreeInfo struct {
 }
 
 type AgentStageExecution struct {
-	RootID          string
-	RuntimeRootPath string
-	Task            Task
-	Stage           StageTemplate
-	Run             StageRun
-	Prompt          string
+	RootID           string
+	RuntimeRootPath  string
+	ParentSessionKey string
+	TaskInput        string
+	Task             Task
+	Stage            StageTemplate
+	Run              StageRun
+	Prompt           string
+}
+
+type LegacyTaskSessionRecord struct {
+	TaskID           string
+	TaskNumber       int
+	TaskTemplateName string
+	GroupID          string
+	ParentSessionKey string
+	InitialInput     string
+	SessionKeys      []string
 }
 
 type Runner interface {

@@ -10,7 +10,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"mindfs/server/internal/agent"
 	agenttypes "mindfs/server/internal/agent/types"
@@ -33,9 +35,11 @@ import (
 )
 
 type RootContext struct {
-	Root    fs.RootInfo
-	Session *session.Manager
-	Watcher *fs.SharedFileWatcher
+	Root         fs.RootInfo
+	Session      *session.Manager
+	Watcher      *fs.SharedFileWatcher
+	backfillOnce sync.Once
+	backfilling  atomic.Bool
 }
 
 type AppContext struct {
@@ -123,20 +127,73 @@ func (s *AppContext) GetSessionManager(rootID string) (*session.Manager, error) 
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if rootCtx.Session != nil {
-		return rootCtx.Session, nil
+		mgr := rootCtx.Session
+		s.mu.Unlock()
+		rootCtx.backfillOnce.Do(func() {
+			s.backfillLegacyTaskSessions(context.Background(), rootID, rootCtx, mgr)
+		})
+		return mgr, nil
 	}
 	mgr := session.NewManager(rootCtx.Root)
 	mgr.SetTitleSync(func(ctx context.Context, key, agentName string) {
 		if agentName != "omp" {
 			return
 		}
+		if rootCtx.backfilling.Load() {
+			if s.Agents != nil {
+				go (&usecase.Service{Registry: s}).SyncSessionTitleAutomatic(context.Background(), rootID, key)
+			}
+			return
+		}
 		(&usecase.Service{Registry: s}).SyncSessionTitleAutomatic(ctx, rootID, key)
 	})
 	rootCtx.Session = mgr
+	s.mu.Unlock()
 
+	rootCtx.backfillOnce.Do(func() {
+		s.backfillLegacyTaskSessions(context.Background(), rootID, rootCtx, mgr)
+	})
 	return mgr, nil
+}
+
+func (s *AppContext) backfillLegacyTaskSessions(ctx context.Context, rootID string, rootCtx *RootContext, mgr *session.Manager) {
+	if s == nil || rootCtx == nil || mgr == nil {
+		return
+	}
+	svc, err := s.GetKanbanService()
+	if err != nil || svc == nil {
+		return
+	}
+	rootCtx.backfilling.Store(true)
+	defer rootCtx.backfilling.Store(false)
+	if err := svc.BackfillLegacyTaskSessions(ctx, rootID, func(rec kanban.LegacyTaskSessionRecord) error {
+		if rec.GroupID != "" && rec.ParentSessionKey != "" {
+			for _, key := range rec.SessionKeys {
+				if _, err := mgr.AttachParentIfTopLevel(ctx, key, rec.ParentSessionKey); err != nil {
+					return err
+				}
+			}
+		}
+		summary := summarizeTaskInputTitle(rec.InitialInput)
+		if summary == "" {
+			return nil
+		}
+		for _, key := range rec.SessionKeys {
+			meta, err := mgr.GetTitleMetadata(ctx, key)
+			if err != nil {
+				continue
+			}
+			if isLegacyFallbackTaskTitle(meta.Name, rec.TaskTemplateName, rec.TaskNumber) {
+				if _, err := mgr.BackfillLegacyNameIfUnrevised(ctx, key, summary); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}); err != nil {
+		log.Printf("[kanban] backfill.error root=%s err=%v", rootID, err)
+	}
 }
 
 func (s *AppContext) GetKanbanService() (*kanban.Service, error) {
@@ -265,11 +322,12 @@ func ensureTaskWorktreeExcluded(rootPath string) error {
 	return err
 }
 
-// taskSessionName prefers the task's own input so sibling task sessions stay
-// distinguishable, and the ordinary auto-naming pass can refine it. Template
-// name plus task number only remains as a fallback for stages without input.
+// taskSessionName prefers a concise summary of the task's own input so sibling
+// task sessions stay distinguishable, and the ordinary auto-naming pass can refine
+// longer titles. Template name plus task number remains only as a fallback when no
+// task input is available.
 func taskSessionName(exec kanban.AgentStageExecution) string {
-	if name := usecase.BuildFallbackSessionName(exec.Run.Input); strings.TrimSpace(name) != "" {
+	if name := summarizeTaskInputTitle(firstNonBlank(exec.TaskInput, exec.Run.Input)); name != "" {
 		return name
 	}
 	name := strings.TrimSpace(exec.Task.TaskTemplateName)
@@ -285,6 +343,118 @@ func taskSessionName(exec kanban.AgentStageExecution) string {
 		name = usecase.BuildFallbackSessionName(exec.Prompt)
 	}
 	return name
+}
+
+func isLegacyFallbackTaskTitle(currentName, templateName string, taskNumber int) bool {
+	currentName = strings.TrimSpace(currentName)
+	if currentName == "" || taskNumber <= 0 {
+		return false
+	}
+	number := "#" + strconv.Itoa(taskNumber)
+	if currentName == number {
+		return true
+	}
+	tmpl := strings.TrimSpace(templateName)
+	return tmpl != "" && currentName == tmpl+" / "+number
+}
+
+func summarizeTaskInputTitle(raw string) string {
+	raw = strings.ReplaceAll(raw, "\r\n", "\n")
+	raw = strings.ReplaceAll(raw, "\r", "\n")
+	for _, line := range strings.Split(raw, "\n") {
+		cleaned := cleanTaskInputTitleLine(line)
+		if cleaned == "" {
+			continue
+		}
+		if title := usecase.BuildFallbackSessionName(cleaned); strings.TrimSpace(title) != "" {
+			return title
+		}
+	}
+	return ""
+}
+
+func cleanTaskInputTitleLine(line string) string {
+	s := strings.TrimSpace(line)
+	for s != "" {
+		before := s
+		s = stripMarkdownListOrHeadingPrefix(s)
+		s = stripTaskInputFieldPrefix(s)
+		s = strings.TrimSpace(s)
+		s = strings.Trim(s, "\"'`“”‘’")
+		s = strings.TrimSpace(s)
+		if s == before {
+			break
+		}
+	}
+	s = strings.TrimRight(s, "。；;，,：:!！?？")
+	s = strings.Trim(s, "\"'`“”‘’")
+	s = strings.TrimSpace(s)
+	if isBareTaskHeadingLabel(s) {
+		return ""
+	}
+	return s
+}
+
+func stripMarkdownListOrHeadingPrefix(s string) string {
+	s = strings.TrimSpace(s)
+	if strings.HasPrefix(s, "#") {
+		i := 0
+		for i < len(s) && s[i] == '#' {
+			i++
+		}
+		if i == len(s) || s[i] == ' ' || s[i] == '\t' {
+			return strings.TrimSpace(s[i:])
+		}
+	}
+	for _, prefix := range []string{"- ", "* ", "+ ", ">"} {
+		if strings.HasPrefix(s, prefix) {
+			return strings.TrimSpace(strings.TrimPrefix(s, prefix))
+		}
+	}
+	// Strip numbered list markers such as "1. ", "2) ", "3、".
+	digits := 0
+	for digits < len(s) && s[digits] >= '0' && s[digits] <= '9' {
+		digits++
+	}
+	if digits > 0 && digits < len(s) {
+		rest := s[digits:]
+		for _, delim := range []string{".", ")", "、"} {
+			if strings.HasPrefix(rest, delim) {
+				after := strings.TrimPrefix(rest, delim)
+				if after == "" || after[0] == ' ' || after[0] == '\t' || delim == "、" {
+					return strings.TrimSpace(after)
+				}
+			}
+		}
+	}
+	return s
+}
+
+func stripTaskInputFieldPrefix(s string) string {
+	lower := strings.ToLower(s)
+	for _, prefix := range []string{
+		"任务目标：", "任务目标:",
+		"工作目标：", "工作目标:",
+		"任务内容：", "任务内容:",
+		"目标：", "目标:",
+		"任务：", "任务:",
+		"goal：", "goal:",
+		"task：", "task:",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			return strings.TrimSpace(s[len(prefix):])
+		}
+	}
+	return s
+}
+
+func isBareTaskHeadingLabel(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "目标", "任务目标", "工作目标", "任务内容", "任务", "goal", "task":
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *AppContext) EnsureAgentSession(ctx context.Context, exec kanban.AgentStageExecution) (string, error) {
@@ -312,22 +482,46 @@ func (s *AppContext) EnsureAgentSession(ctx context.Context, exec kanban.AgentSt
 			return strings.TrimSpace(exec.Run.SessionKey), nil
 		}
 	}
+	parentKey := strings.TrimSpace(exec.ParentSessionKey)
+	if parentKey != "" && !reusable(parentKey) {
+		parentKey = ""
+	}
 	name := taskSessionName(exec)
 	created, err := uc.CreateSession(ctx, usecase.CreateSessionInput{
 		RootID: exec.RootID,
 		Input: session.CreateInput{
-			Type:     session.TypeChat,
-			Agent:    exec.Stage.Agent,
-			Model:    exec.Stage.Model,
-			PlanMode: exec.Stage.PlanMode,
-			Name:     name,
-			TaskID:   exec.Task.ID,
+			Type:             session.TypeChat,
+			ParentSessionKey: parentKey,
+			Agent:            exec.Stage.Agent,
+			Model:            exec.Stage.Model,
+			PlanMode:         exec.Stage.PlanMode,
+			Name:             name,
+			TaskID:           exec.Task.ID,
 		},
 	})
 	if err != nil {
 		return "", err
 	}
 	s.BroadcastSessionMetaUpdated(exec.RootID, created)
+	if rawInput := firstNonBlank(exec.TaskInput, exec.Run.Input); rawInput != "" && utf8.RuneCountInString(created.Name) > 20 && s.Agents != nil {
+		go func(rootID, sessionKey, agentName, model, firstMessage, expectedName string) {
+			updated, err := uc.SuggestSessionName(context.Background(), usecase.SuggestSessionNameInput{
+				RootID:       rootID,
+				SessionKey:   sessionKey,
+				Agent:        agentName,
+				Model:        model,
+				FirstMessage: firstMessage,
+				ExpectedName: expectedName,
+			})
+			if err != nil {
+				log.Printf("[session-name] task.async.error root=%s session=%s agent=%s err=%v", rootID, sessionKey, agentName, err)
+				return
+			}
+			if updated != nil {
+				s.BroadcastSessionMetaUpdated(rootID, updated)
+			}
+		}(exec.RootID, created.Key, exec.Stage.Agent, exec.Stage.Model, rawInput, created.Name)
+	}
 	return created.Key, nil
 }
 

@@ -10,11 +10,13 @@ import React, {
   useState,
   useSyncExternalStore,
 } from "react";
-import { resolveInputSession } from "./services/inputSession";
+import { resolveInputSession, shouldUpdateDrawerForStream } from "./services/inputSession";
 import { useProjectSessionView } from "./hooks/useProjectSessionView";
 import { useFileDrop } from "./hooks/useFileDrop";
 import { FileEditStore, fileEditKey } from "./services/fileEditing";
 import { normalizePathForRoot, shouldRedirectToRelayNodes } from "./services/fileNavigation";
+import { parseFileLocation } from "./services/markdownLinks";
+import { openFileInIDEA } from "./services/openInIdea";
 import { getViewModeSystemPrompt } from "./renderer/viewCatalog";
 import { Renderer } from "./renderer/Renderer";
 import {
@@ -49,6 +51,7 @@ import {
   startTokenStationBinding,
   type TokenStationInfo,
 } from "./services/tokenStation";
+import { usagePageURL } from "./services/usagePage";
 import { syncAgentAPIProviders } from "./services/agentConfig";
 import { syncNativeReplyPollerE2EE } from "./services/replyPoller";
 import {
@@ -150,6 +153,7 @@ import { isNativeShellRuntime } from "./services/runtime";
 import {
   applyPinnedSnapshotToSessions,
   mergeSessionItems,
+  promotePendingSessionInList,
 } from "./services/sessionListMerge";
 // 直接导入标准组件
 import { AppShell } from "./layout/AppShell";
@@ -182,6 +186,7 @@ import { OnboardingTour } from "./components/OnboardingTour";
 import { WorktreeBranchSelector } from "./components/WorktreeBranchSelector";
 import { NoWorktreeIcon } from "./components/NoWorktreeIcon";
 import { renderToolIcon } from "./components/stream/ToolCallCard";
+import { hasRenderableToolContent, mergeStreamToolCallMeta } from "./components/stream/toolCallModel";
 import TokenEditor, { type TokenEditorHandle } from "./components/editor/TokenEditor";
 import {
   type GitHubImportState,
@@ -210,7 +215,8 @@ import {
 } from "./services/tasks";
 import { shouldApplyTaskDetail } from "./services/taskDetailOrder";
 import { mergeRelatedFileGroups, taskIdsForUpdatedSession } from "./services/taskRelatedFiles";
-import { collectPastedFiles, normalizePastedFiles } from "./services/pasteFiles";
+import { collectPastedFiles, hasClipboardPlainText, normalizePastedFiles } from "./services/pasteFiles";
+import { canReadHostClipboardFiles, pasteHostClipboardFiles } from "./services/hostClipboard";
 import { useI18n, type MessageKey, type MessageParams } from "./i18n";
 import {
   completeOnboarding,
@@ -608,6 +614,7 @@ type Exchange = {
   fast_service?: "" | "on" | "off";
   content?: string;
   thought_id?: string;
+  steer_id?: string;
   context_window?: {
     totalTokens: number;
     modelContextWindow: number;
@@ -1202,49 +1209,6 @@ function joinDisplayPath(base: string, path: string): string {
   return `${normalizedBase}/${normalizedPath}`;
 }
 
-function parseFileLocation(path: string): {
-  path: string;
-  targetLine?: number;
-  targetColumn?: number;
-} {
-  const raw = String(path || "");
-  const [base, fragment = ""] = raw.split("#", 2);
-  if (fragment) {
-    const match = /^L(\d+)(?:C(\d+))?$/i.exec(fragment.trim());
-    if (match) {
-      const targetLine = Number.parseInt(match[1], 10);
-      const targetColumn = match[2] ? Number.parseInt(match[2], 10) : undefined;
-      return {
-        path: base,
-        targetLine:
-          Number.isFinite(targetLine) && targetLine > 0 ? targetLine : undefined,
-        targetColumn:
-          targetColumn && Number.isFinite(targetColumn) && targetColumn > 0
-            ? targetColumn
-            : undefined,
-      };
-    }
-  }
-
-  const colonMatch = /^(.*):(\d+)(?::(\d+))?$/.exec(base.trim());
-  if (!colonMatch) {
-    return { path: base };
-  }
-  const targetLine = Number.parseInt(colonMatch[2], 10);
-  const targetColumn = colonMatch[3]
-    ? Number.parseInt(colonMatch[3], 10)
-    : undefined;
-  return {
-    path: colonMatch[1],
-    targetLine:
-      Number.isFinite(targetLine) && targetLine > 0 ? targetLine : undefined,
-    targetColumn:
-      targetColumn && Number.isFinite(targetColumn) && targetColumn > 0
-        ? targetColumn
-        : undefined,
-  };
-}
-
 function parentDirsOfFile(path: string): string[] {
   const normalized = normalizePath(path);
   if (!normalized) return [];
@@ -1568,7 +1532,6 @@ export function App({ onGoHome }: AppProps) {
   const sessionSearchTargetCounterRef = useRef(0);
   const currentSessionRef = useRef<SessionItem | null>(null);
   const interactionModeRef = useRef<"main" | "drawer">("main");
-  const pendingDraftRef = useRef<PendingSend | null>(null);
   const pendingBySessionRef = useRef<Record<string, PendingSend>>({});
   const pendingRequestRef = useRef<Record<string, PendingSend>>({});
   const queuedMessagesBySessionRef = useRef<Record<string, SessionQueueItem[]>>({});
@@ -1582,7 +1545,6 @@ export function App({ onGoHome }: AppProps) {
   const staleSessionKeysRef = useRef<Set<string>>(new Set());
   const invalidTreeCacheKeysRef = useRef<Set<string>>(new Set());
   const boundSessionByRootRef = useRef<Record<string, string | null>>({});
-  const suppressedAutoBindSessionByRootRef = useRef<Record<string, string | null>>({});
   const drawerSessionByRootRef = useRef<Record<string, SessionItem | null>>({});
   const selectedSessionByRootRef = useRef<Record<string, string | null>>({});
   const mainViewPreferenceByRootRef = useRef<
@@ -2250,15 +2212,29 @@ export function App({ onGoHome }: AppProps) {
     event.currentTarget.value = "";
   }, [appendTaskInlineAttachments]);
 
+  const pasteTaskInlineHostClipboardAttachments = useCallback(() => {
+    if (taskInlineSaving || !currentRootIdRef.current || !canReadHostClipboardFiles()) return;
+    void pasteHostClipboardFiles(appendTaskInlineAttachments, (err) => {
+      reportError("file.write_failed", String((err as Error)?.message || t("task.saveFailed")));
+    });
+  }, [appendTaskInlineAttachments, t, taskInlineSaving]);
+
   const handleTaskInlinePaste = useCallback((event: React.ClipboardEvent<HTMLDivElement>) => {
     if (taskInlineSaving || !currentRootIdRef.current) return;
     const pastedFiles = collectPastedFiles(event.clipboardData);
-    if (pastedFiles.length === 0) return;
-    // 任务内联编辑同样接受微信/资源管理器给出的文件剪贴板。
-    event.preventDefault();
-    event.stopPropagation();
-    void normalizePastedFiles(pastedFiles).then(appendTaskInlineAttachments);
-  }, [appendTaskInlineAttachments, taskInlineSaving]);
+    if (pastedFiles.length > 0) {
+      // 任务内联编辑同样接受微信/资源管理器给出的文件剪贴板。
+      event.preventDefault();
+      event.stopPropagation();
+      void normalizePastedFiles(pastedFiles).then(appendTaskInlineAttachments);
+      return;
+    }
+    if (!hasClipboardPlainText(event.clipboardData) && canReadHostClipboardFiles()) {
+      event.preventDefault();
+      event.stopPropagation();
+      pasteTaskInlineHostClipboardAttachments();
+    }
+  }, [appendTaskInlineAttachments, pasteTaskInlineHostClipboardAttachments, taskInlineSaving]);
 
   const removeTaskInlineAttachment = useCallback((id: string) => {
     setTaskInlineEdit((prev) => prev
@@ -3259,7 +3235,6 @@ export function App({ onGoHome }: AppProps) {
     void clearCachedSessionsForRoot(root);
 
     delete boundSessionByRootRef.current[root];
-    delete suppressedAutoBindSessionByRootRef.current[root];
     delete drawerSessionByRootRef.current[root];
     delete selectedSessionByRootRef.current[root];
     delete mainViewPreferenceByRootRef.current[root];
@@ -4032,6 +4007,11 @@ export function App({ onGoHome }: AppProps) {
       const selectedKey = selected?.key || selected?.session_key;
       const selectedRoot =
         (selected?.root_id as string | undefined) || currentRootIdRef.current;
+      const realName =
+        typeof (realCached as any)?.name === "string" &&
+        (realCached as any).name.trim()
+          ? ((realCached as any).name as string)
+          : "";
       const pendingName =
         (typeof (pendingCached as any)?.name === "string" &&
         (pendingCached as any).name
@@ -4099,25 +4079,20 @@ export function App({ onGoHome }: AppProps) {
       }
       if (currentRootIdRef.current === rootID) {
         setSessions((prev) =>
-          prev.map((item) => {
-            const itemKey = item.key || item.session_key;
-            if (itemKey !== pendingKey) {
-              return item;
-            }
-            return {
-              ...(item as any),
+          promotePendingSessionInList(
+            prev,
+            pendingKey,
+            sessionKey,
+            {
               ...(latestReal as any),
               key: sessionKey,
               session_key: sessionKey,
               root_id: rootID,
-              name:
-                (typeof (latestReal as any)?.name === "string" &&
-                (latestReal as any).name
-                  ? (latestReal as any).name
-                  : "") || pendingName,
+              name: realName,
               pending: true,
-            } as SessionItem;
-          }),
+            } as Partial<SessionItem>,
+            pendingName,
+          ),
         );
       }
 
@@ -4382,17 +4357,79 @@ export function App({ onGoHome }: AppProps) {
     [rootSessionKey, bumpCacheVersion],
   );
 
+  const appendSteerMessageForSession = useCallback(
+    (rootID: string, sessionKey: string, data: any) => {
+      const content = typeof data?.content === "string" ? data.content : "";
+      if (!content.trim()) return;
+      const steerID = typeof data?.id === "string" ? data.id : "";
+      const timestamp =
+        typeof data?.timestamp === "string" && data.timestamp
+          ? data.timestamp
+          : new Date().toISOString();
+      const cacheKey = rootSessionKey(rootID, sessionKey);
+      const cached = sessionCacheRef.current[cacheKey];
+      const base =
+        cached ||
+        ({
+          key: sessionKey,
+          type: "chat",
+          agent: "",
+          name: "",
+          created_at: timestamp,
+          updated_at: timestamp,
+          exchanges: [],
+        } as any);
+      const list = [...(((base as any).exchanges || []) as Exchange[])];
+      if (
+        steerID &&
+        list.some((item) => item.role === "steer" && item.steer_id === steerID)
+      ) {
+        return;
+      }
+      list.push({
+        role: "steer",
+        steer_id: steerID || undefined,
+        content,
+        timestamp,
+      });
+      sessionCacheRef.current[cacheKey] = {
+        ...(base as any),
+        exchanges: list,
+        updated_at: timestamp,
+      } as Session;
+      bumpCacheVersion();
+    },
+    [rootSessionKey, bumpCacheVersion],
+  );
+
   const appendToolCallForSession = useCallback(
     (rootID: string, sessionKey: string, toolCall: any, update: boolean) => {
       if (!toolCall) return;
       const now = new Date().toISOString();
       const cacheKey = rootSessionKey(rootID, sessionKey);
-      const mergeToolCall = (existing: any, incoming: any) => {
-        const merged = { ...(existing || {}), ...incoming };
-        const incomingMeta = (incoming?.meta || {}) as Record<string, unknown>;
-        if (existing?.meta || incoming?.meta) {
-          merged.meta = { ...(existing?.meta || {}), ...incomingMeta };
+      const measureToolBytes = (tc: any): number => {
+        let bytes = 0;
+        if (Array.isArray(tc?.content)) {
+          for (const item of tc.content) {
+            if (typeof item?.text === "string") {
+              bytes += item.text.length;
+            }
+          }
         }
+        const tcMeta = tc?.meta;
+        if (tcMeta && typeof tcMeta === "object") {
+          if (typeof tcMeta.input === "string") bytes += tcMeta.input.length;
+          if (typeof tcMeta.output === "string") bytes += tcMeta.output.length;
+        }
+        return bytes;
+      };
+      const mergeToolCall = (existing: any, incoming: any) => {
+        const nowMs = Date.now();
+        const merged = { ...(existing || {}), ...incoming };
+        const existingMeta = (existing?.meta || {}) as Record<string, unknown>;
+        const incomingMeta = (incoming?.meta || {}) as Record<string, unknown>;
+        const nextMeta = mergeStreamToolCallMeta(existingMeta, incomingMeta);
+        merged.meta = nextMeta;
         const isUserShellStream =
           incomingMeta.source === "userShell" && incomingMeta.phase === "stream";
         if (isUserShellStream) {
@@ -4408,10 +4445,60 @@ export function App({ onGoHome }: AppProps) {
           } else {
             merged.content = mergedContent;
           }
-          merged.meta = { ...(existing?.meta || {}), ...incomingMeta };
+          merged.meta = mergeStreamToolCallMeta(existingMeta, incomingMeta);
         }
         if (!incoming.kind && existing?.kind) merged.kind = existing.kind;
         if (!incoming.title && existing?.title) merged.title = existing.title;
+        if (!incoming.status && existing?.status) merged.status = existing.status;
+        if (!isUserShellStream) {
+          if (hasRenderableToolContent(existing?.content) && !hasRenderableToolContent(incoming?.content)) {
+            merged.content = existing.content;
+          }
+          if (
+            Array.isArray(existing?.locations) &&
+            existing.locations.length > 0 &&
+            (!Array.isArray(incoming?.locations) || incoming.locations.length === 0)
+          ) {
+            merged.locations = existing.locations;
+          }
+        }
+
+        const mergedKind = `${merged.kind || ""}`.trim().toLowerCase();
+        if (
+          mergedKind === "execute" &&
+          existing?.title &&
+          typeof existingMeta.description === "string" &&
+          existingMeta.description.trim() &&
+          String(existing.title).trim() === existingMeta.description.trim()
+        ) {
+          const incomingTitle = typeof incoming?.title === "string" ? incoming.title.trim() : "";
+          const rawCmd =
+            typeof (merged.meta as Record<string, unknown>)?.command === "string"
+              ? String((merged.meta as Record<string, unknown>).command).trim()
+              : "";
+          const stripPrompt = (value: string) => value.trim().replace(/^\$\s*/, "");
+          if (
+            !incomingTitle ||
+            (rawCmd &&
+              (incomingTitle === rawCmd || stripPrompt(incomingTitle) === stripPrompt(rawCmd)))
+          ) {
+            merged.title = existing.title;
+          }
+        }
+
+        const incomingHasDetails =
+          (Array.isArray(incoming?.content) && incoming.content.length > 0) ||
+          (Array.isArray(incoming?.locations) && incoming.locations.length > 0) ||
+          Boolean(
+            incomingMeta.input ||
+              incomingMeta.inputCompacted === true ||
+              incomingMeta.output ||
+              incomingMeta.command ||
+              incomingMeta.error,
+          );
+        if (incomingHasDetails && merged.meta?.noDetails === true) {
+          delete merged.meta.noDetails;
+        }
         const existingStatus = `${existing?.status || ""}`.toLowerCase();
         const incomingStatus = `${incoming?.status || ""}`.toLowerCase();
         if (
@@ -4425,6 +4512,49 @@ export function App({ onGoHome }: AppProps) {
         ) {
           merged.status = existing.status;
         }
+
+        const finalMeta = (merged.meta || {}) as Record<string, unknown>;
+        const startedAtMs =
+          typeof finalMeta.startedAtMs === "number" &&
+          Number.isFinite(finalMeta.startedAtMs) &&
+          finalMeta.startedAtMs > 0
+            ? finalMeta.startedAtMs
+            : nowMs;
+        finalMeta.startedAtMs = startedAtMs;
+        if (
+          typeof incomingMeta.updatedAtMs !== "number" ||
+          !Number.isFinite(incomingMeta.updatedAtMs)
+        ) {
+          finalMeta.updatedAtMs = nowMs;
+        }
+        const prevBytes =
+          typeof existingMeta.receivedBytes === "number" && Number.isFinite(existingMeta.receivedBytes)
+            ? existingMeta.receivedBytes
+            : 0;
+        const serverBytes =
+          typeof incomingMeta.receivedBytes === "number" && Number.isFinite(incomingMeta.receivedBytes)
+            ? incomingMeta.receivedBytes
+            : 0;
+        const localBytes = measureToolBytes(merged);
+        const maxBytes = Math.max(prevBytes, serverBytes, localBytes);
+        if (maxBytes > 0) {
+          finalMeta.receivedBytes = maxBytes;
+        }
+        const finalStatus = `${merged.status || ""}`.trim().toLowerCase();
+        const isTerminal =
+          finalStatus === "complete" ||
+          finalStatus === "completed" ||
+          finalStatus === "success" ||
+          finalStatus === "failed" ||
+          finalStatus === "error" ||
+          finalStatus === "cancelled";
+        if (
+          isTerminal &&
+          (typeof finalMeta.durationMs !== "number" || !Number.isFinite(finalMeta.durationMs))
+        ) {
+          finalMeta.durationMs = Math.max(0, nowMs - startedAtMs);
+        }
+        merged.meta = finalMeta;
         return merged;
       };
       const updateList = (prevList: Exchange[]) => {
@@ -4448,7 +4578,7 @@ export function App({ onGoHome }: AppProps) {
             }
           }
         }
-        list.push({ role: "tool", content: "", timestamp: now, toolCall });
+        list.push({ role: "tool", content: "", timestamp: now, toolCall: mergeToolCall(undefined, toolCall) });
         return list;
       };
       const cached = sessionCacheRef.current[cacheKey];
@@ -6900,20 +7030,6 @@ export function App({ onGoHome }: AppProps) {
         bumpCacheVersion();
       } else if (!sendSessionKey) {
         const tempSessionKey = session?.key || "";
-        pendingDraftRef.current = {
-          rootId: activeRoot,
-          mode: effectiveMode,
-          agent: effectiveAgent,
-          model: effectiveModel,
-          agentMode: effectiveAgentMode,
-          effort: effectiveEffort,
-          fastService: effectiveFastService,
-          shell: effectiveShell,
-          message,
-          timestamp: now,
-          requestId,
-          tempKey,
-        };
         const draftSession = {
           ...(session as any),
           exchanges: [userEx],
@@ -7084,10 +7200,6 @@ export function App({ onGoHome }: AppProps) {
       const script = commands.map((command) => command.trim()).filter(Boolean).join("\n");
       if (!script) {
         throw new Error(t("agentConfig.noCommand"));
-      }
-      const previousBoundKey = boundSessionByRootRef.current[activeRoot];
-      if (previousBoundKey && !previousBoundKey.startsWith("pending-")) {
-        suppressedAutoBindSessionByRootRef.current[activeRoot] = previousBoundKey;
       }
       selectedSessionRef.current = null;
       currentSessionRef.current = null;
@@ -7977,7 +8089,6 @@ export function App({ onGoHome }: AppProps) {
         delete record[oldID];
       };
       moveRecordKey(boundSessionByRootRef.current);
-      moveRecordKey(suppressedAutoBindSessionByRootRef.current);
       moveRecordKey(drawerSessionByRootRef.current);
       moveRecordKey(selectedSessionByRootRef.current);
       moveRecordKey(mainViewPreferenceByRootRef.current);
@@ -9505,102 +9616,7 @@ export function App({ onGoHome }: AppProps) {
           : resolveRootForSessionKey(streamKey) || currentRootIdRef.current;
       if (!streamKey || !activeRoot) return;
       const ck = rootSessionKey(activeRoot, streamKey);
-      let pending = pendingBySessionRef.current[ck];
-      if (!pending) {
-        const draft = pendingDraftRef.current;
-        if (
-          draft &&
-          draft.rootId === activeRoot &&
-          streamKey !==
-            (suppressedAutoBindSessionByRootRef.current[activeRoot] || "")
-        ) {
-          pending = draft;
-          pendingBySessionRef.current[ck] = draft;
-          pendingDraftRef.current = null;
-          console.info("[session/stream] attach_pending_draft", { rootId: activeRoot, streamKey, requestId: draft.requestId, tempKey: draft.tempKey || null });
-        }
-      }
-      const boundKey = boundSessionByRootRef.current[activeRoot] || "";
-      const suppressedAutoBindKey =
-        suppressedAutoBindSessionByRootRef.current[activeRoot] || "";
-      if (
-        streamKey !== suppressedAutoBindKey &&
-        (!boundKey ||
-          (typeof boundKey === "string" && boundKey.startsWith("pending-")))
-      ) {
-        if (suppressedAutoBindKey && streamKey !== suppressedAutoBindKey) {
-          suppressedAutoBindSessionByRootRef.current[activeRoot] = null;
-        }
-        setBoundSessionForRoot(activeRoot, streamKey);
-        if (pending) {
-          const pendingName =
-            (drawerSessionByRootRef.current[activeRoot]?.key ===
-            pending.tempKey &&
-            typeof (drawerSessionByRootRef.current[activeRoot] as any)?.name ===
-              "string"
-              ? ((drawerSessionByRootRef.current[activeRoot] as any).name as string)
-              : "") ||
-            ((selectedSessionRef.current?.key ||
-              selectedSessionRef.current?.session_key) === pending.tempKey &&
-            (((selectedSessionRef.current?.root_id as string | undefined) ||
-              currentRootIdRef.current) === activeRoot) &&
-            typeof selectedSessionRef.current?.name === "string"
-              ? selectedSessionRef.current.name
-              : "") ||
-            t("session.new");
-          const userEx = {
-            role: "user",
-            content: pending.message,
-            timestamp: pending.timestamp,
-            model: pending.model,
-	            mode: pending.agentMode,
-	            effort: pending.effort,
-	            fast_service: pending.fastService || "",
-	            shell: pending.shell || "",
-          };
-          const cached =
-            sessionCacheRef.current[ck] ||
-            ({
-              key: streamKey,
-              type: pending.mode,
-              agent: pending.agent,
-              model: pending.model,
-	              mode: pending.agentMode,
-	              effort: pending.effort,
-	              fast_service: pending.fastService || "",
-	              shell: pending.shell || "",
-              name: pendingName,
-              created_at: pending.timestamp,
-              updated_at: pending.timestamp,
-              exchanges: [],
-            } as any);
-          const prevExchanges = Array.isArray((cached as any).exchanges)
-            ? ((cached as any).exchanges as Exchange[])
-            : [];
-          sessionCacheRef.current[ck] = {
-            ...(cached as any),
-            exchanges: prevExchanges.length > 0 ? prevExchanges : [userEx],
-            updated_at: new Date().toISOString(),
-          } as Session;
-          bumpCacheVersion();
-        }
-        const seeded = sessionCacheRef.current[ck];
-        if (seeded) {
-          setDrawerSessionForRoot(activeRoot, {
-            ...(seeded as any),
-            pending: true,
-          } as Session);
-        }
-      }
-      if (pending?.tempKey) {
-        console.info("[session/stream] promote_pending", { rootId: activeRoot, tempKey: pending.tempKey, streamKey, requestId: pending.requestId });
-        promotePendingSessionForRoot(
-          activeRoot,
-          pending.tempKey,
-          streamKey,
-          sessionCacheRef.current[ck] || null,
-        );
-      }
+      const pending = pendingBySessionRef.current[ck];
       const event = payload.event;
       if (!event?.type) return;
       const markStreamPending = () => {
@@ -9609,10 +9625,7 @@ export function App({ onGoHome }: AppProps) {
       };
       const updateDrawerIfShowingStream = () => {
         const drawerKey = drawerSessionByRootRef.current[activeRoot]?.key || "";
-        if (
-          drawerKey !== streamKey &&
-          (!pending?.tempKey || drawerKey !== pending.tempKey)
-        ) {
+        if (!shouldUpdateDrawerForStream(drawerKey, streamKey)) {
           return;
         }
         const latest = sessionCacheRef.current[ck];
@@ -9690,6 +9703,14 @@ export function App({ onGoHome }: AppProps) {
           break;
         case "compact_notice":
           appendCompactNoticeForSession(
+            activeRoot,
+            streamKey,
+            event.data || {},
+          );
+          updateDrawerIfShowingStream();
+          break;
+        case "steer_message":
+          appendSteerMessageForSession(
             activeRoot,
             streamKey,
             event.data || {},
@@ -10236,12 +10257,10 @@ export function App({ onGoHome }: AppProps) {
               ...pending,
               timestamp: acceptedTimestamp,
               sessionKey: acceptedSessionKey,
+              tempKey: "",
             };
             setMultiProjectSessionPending(pending.rootId, pending.tempKey, false);
             setMultiProjectSessionPending(pending.rootId, acceptedSessionKey, true);
-            if (pendingDraftRef.current?.requestId === pending.requestId) {
-              pendingDraftRef.current = null;
-            }
             promotePendingSessionForRoot(
               pending.rootId,
               pending.tempKey,
@@ -10861,7 +10880,6 @@ export function App({ onGoHome }: AppProps) {
     markSessionStale,
     resolvePendingForSession,
     setSelectedPendingByKey,
-    setBoundSessionForRoot,
     setDrawerSessionForRoot,
     setMultiProjectSessionPending,
     refreshManagedRoots,
@@ -11492,6 +11510,57 @@ export function App({ onGoHome }: AppProps) {
     [openRelatedFileDiff],
   );
 
+  const handleOpenInIDEA = useCallback(
+    async (target: { root?: string; path: string; line?: number; column?: number }) => {
+      const root = target.root || currentRootIdRef.current;
+      const parsed = parseFileLocation(String(target.path || ""));
+      if (!parsed.path.trim()) return;
+      const rootInfo = root ? managedRootByIdRef.current[String(root)] : undefined;
+      const normalizedPath = normalizePathForRoot(parsed.path, rootInfo?.root_path);
+      const pathToOpen = normalizedPath || (root ? "." : "");
+      if (!pathToOpen) return;
+      await openFileInIDEA({
+        root: root || undefined,
+        path: pathToOpen,
+        line: target.line ?? parsed.targetLine,
+        column: target.column ?? parsed.targetColumn,
+      });
+    },
+    [],
+  );
+
+  const handleOpenInIDEAWithToast = useCallback(
+    async (target: { root?: string; path: string; line?: number; column?: number }) => {
+      try {
+        await handleOpenInIDEA(target);
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : "";
+        const message = detail
+          ? `${t("fileViewer.openInIDEAFailed")}: ${detail}`
+          : t("fileViewer.openInIDEAFailed");
+        reportError("file.read_failed", message, {
+          severity: "warning",
+          recoverable: true,
+          details: {
+            root: target.root || currentRootIdRef.current,
+            path: target.path,
+          },
+        });
+      }
+    },
+    [handleOpenInIDEA, t],
+  );
+
+  const handleSelectedSessionOpenInIDEA = useCallback(
+    (targetPath: string) => {
+      const root =
+        (selectedSessionRef.current?.root_id as string | undefined) ||
+        currentRootIdRef.current;
+      void handleOpenInIDEAWithToast({ root: root || undefined, path: targetPath });
+    },
+    [handleOpenInIDEAWithToast],
+  );
+
   const drawerSessionSnapshot = useMemo(
     () =>
       currentSession ? getSessionSnapshot(currentRootId, currentSession) : null,
@@ -11547,6 +11616,14 @@ export function App({ onGoHome }: AppProps) {
       void openRelatedFileDiff(root, file);
     },
     [openRelatedFileDiff],
+  );
+
+  const handleDrawerSessionOpenInIDEA = useCallback(
+    (targetPath: string) => {
+      const root = currentRootIdRef.current;
+      void handleOpenInIDEAWithToast({ root: root || undefined, path: targetPath });
+    },
+    [handleOpenInIDEAWithToast],
   );
 
   const handleRemoveSessionRelatedFile = useCallback(
@@ -11845,6 +11922,7 @@ export function App({ onGoHome }: AppProps) {
       }
       gitFileStatsByPath={gitFileStatsByPath}
       onFileClick={handleSelectedSessionFileClick}
+      onOpenInIDEA={!isNativeShellRuntime() ? handleSelectedSessionOpenInIDEA : undefined}
       onRootClick={(root) => {
         void actionHandlers.open_dir({
           path: root,
@@ -12070,14 +12148,6 @@ export function App({ onGoHome }: AppProps) {
     ) : null;
 
   let workspaceView: React.ReactNode;
-  const gitStatusAvailable = gitStatus?.available === true;
-  const gitHistoryAvailable = gitHistory?.available === true;
-  const gitStatusExpanded = currentRootId ? gitStatusExpandedByRoot[currentRootId] !== false : true;
-  const gitHistoryExpandedCommits = currentRootId ? gitHistoryExpandedByRoot[currentRootId] || {} : {};
-  const shouldRenderGitPanel =
-    gitStatusLoading || gitStatusAvailable;
-  const shouldRenderGitHistoryPanel =
-    gitHistoryLoading || (gitHistoryAvailable && (gitHistory?.items.length || 0) > 0);
   const activePendingPluginTrust =
     pendingPluginTrust && pendingPluginTrust.rootId === currentRootId ? pendingPluginTrust : null;
   const relatedSessionSnapshot =
@@ -13820,6 +13890,7 @@ export function App({ onGoHome }: AppProps) {
         onSessionClick={(sessionKey) =>
           handleSessionChipClick(sessionKey, currentRootIdRef.current)
         }
+        onOpenInIDEA={!isNativeShellRuntime() ? handleOpenInIDEAWithToast : undefined}
         onSelectionChange={handleViewerSelectionChange}
       />
     );
@@ -14012,6 +14083,7 @@ export function App({ onGoHome }: AppProps) {
             }
             onPathClick={handleFileViewerPathClick}
             onFileClick={handleFileViewerFileClick}
+            onOpenInIDEA={!isNativeShellRuntime() ? handleOpenInIDEA : undefined}
           />
         </div>
       );
@@ -14755,6 +14827,26 @@ export function App({ onGoHome }: AppProps) {
           >
             {tokenStationBalanceText}
           </span>
+          <a
+            href={usagePageURL()}
+            title={t("usage.title")}
+            style={{
+              flex: "0 0 auto",
+              height: 23,
+              display: "inline-flex",
+              alignItems: "center",
+              border: "1px solid var(--panel-border)",
+              borderRadius: 6,
+              padding: "0 6px",
+              fontSize: 11,
+              fontWeight: 650,
+              color: "var(--text-secondary)",
+              textDecoration: "none",
+              whiteSpace: "nowrap",
+            }}
+          >
+            {t("usage.title")}
+          </a>
           {canApplyTokenStationConfig ? (
             <button
               type="button"
@@ -15030,6 +15122,7 @@ export function App({ onGoHome }: AppProps) {
                   ? dirCandidate
                   : "";
                 replaceURLState({ root, file: "", session: "", cursor: 0, pluginQuery: {}, dir });
+                setBoundSessionForRoot(root, null);
                 setDrawerSessionForRoot(root, null);
                 interactionModeRef.current = "main";
                 setInteractionMode("main");
@@ -15128,6 +15221,7 @@ export function App({ onGoHome }: AppProps) {
                 interactionMode="drawer"
                 gitFileStatsByPath={gitFileStatsByPath}
                 onFileClick={handleDrawerSessionFileClick}
+                onOpenInIDEA={!isNativeShellRuntime() ? handleDrawerSessionOpenInIDEA : undefined}
                 onRootClick={(root) => {
                   void actionHandlers.open_dir({
                     path: root,
@@ -15557,6 +15651,7 @@ export function App({ onGoHome }: AppProps) {
                       }
                     }}
                     onPaste={handleTaskInlinePaste}
+                    onEmptyPasteShortcut={pasteTaskInlineHostClipboardAttachments}
                     onKeyDown={handleTaskInlineEditorKeyDown}
                     onEnter={handleTaskInlineEditorEnter}
                   />

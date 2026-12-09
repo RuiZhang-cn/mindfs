@@ -3,8 +3,9 @@ import { createPortal } from "react-dom";
 import { defaultRangeExtractor, useVirtualizer } from "@tanstack/react-virtual";
 import { useSessionStream, type TimelineItem } from "../hooks/useSessionStream";
 import { sessionService, type TodoUpdate } from "../services/session";
-import { ThinkingBlock } from "./stream/ThinkingBlock";
-import { ToolCallCard, renderToolIcon, type ToolCallViewCache } from "./stream/ToolCallCard";
+import { ProcessStepGroup, ThinkingBlock, ToolCallCard } from "./stream";
+import { renderToolIcon, type ToolCallViewCache } from "./stream/ToolCallCard";
+import { buildDisplayTimeline, type DisplayTimelineItem } from "./stream/processGroupModel";
 import { AgentIcon } from "./AgentIcon";
 import { InlineTokenText } from "./InlineTokenText";
 import { MarkdownViewer } from "./MarkdownViewer";
@@ -90,6 +91,7 @@ type SessionViewerProps = SessionHeaderActions & {
     { status: string; additions: number; deletions: number }
   >;
   onFileClick?: (file: RelatedFile & { name?: string }) => void;
+  onOpenInIDEA?: (path: string) => void;
   onRootClick?: (rootId: string) => void;
   onRemoveRelatedFile?: (path: string, head?: string, repoPath?: string, repoKind?: string) => void;
   onAskUserAnswer?: (input: {
@@ -602,14 +604,16 @@ const formatTime = (isoString: string | undefined, locale: Locale) => {
 
 const formatToolCallFallbackResult = (toolCall: Partial<ToolCall>): string => {
   const kind = (toolCall.kind || "").toLowerCase();
-  if (kind === "read") return "";
+  const rawOutput = toolCall.meta?.output;
+  if (kind === "read") {
+    return typeof rawOutput === "string" && rawOutput.trim() !== "" ? rawOutput : "";
+  }
   const rawInput = toolCall.meta?.input;
   if (typeof rawInput === "string" && rawInput.trim() !== "") {
     const todoMarkdown = formatTodoToolCallInput(rawInput);
     if (todoMarkdown) return todoMarkdown;
     return rawInput;
   }
-  const rawOutput = toolCall.meta?.output;
   if (typeof rawOutput === "string" && rawOutput.trim() !== "")
     return rawOutput;
   return "";
@@ -650,17 +654,28 @@ const formatTodoToolCallInput = (rawInput: string): string => {
   }
 };
 
-function isAuxiliaryTimelineItem(item: TimelineItem | null): boolean {
+function isAuxiliaryTimelineItem(item: DisplayTimelineItem | null): boolean {
   return (
     item?.type === "tool" ||
     item?.type === "thought" ||
     item?.type === "todo" ||
     item?.type === "plan" ||
-    item?.type === "compact"
+    item?.type === "compact" ||
+    item?.type === "process_group"
   );
 }
 
-function PlanUpdateCard({ content, rootId }: { content: string; rootId?: string | null }) {
+function PlanUpdateCard({
+  content,
+  rootId,
+  onFileClick,
+  onOpenInIDEA,
+}: {
+  content: string;
+  rootId?: string | null;
+  onFileClick?: (path: string) => void;
+  onOpenInIDEA?: (path: string) => void;
+}) {
   return (
     <div
       style={{
@@ -684,7 +699,12 @@ function PlanUpdateCard({ content, rootId }: { content: string; rootId?: string 
         Plan
       </div>
       <div style={{ padding: "10px" }}>
-        <MarkdownViewer content={content || ""} root={rootId || undefined} />
+        <MarkdownViewer
+          content={content || ""}
+          root={rootId || undefined}
+          onFileClick={onFileClick}
+          onOpenInIDEA={onOpenInIDEA}
+        />
       </div>
     </div>
   );
@@ -723,8 +743,61 @@ function CompactNoticeCard({
   );
 }
 
-function TodoUpdateCard({ todoUpdate }: { todoUpdate: TodoUpdate }) {
+function TodoUpdateCard({
+  todoUpdate,
+  isTodoActive = false,
+  viewCache,
+  viewCacheKey,
+}: {
+  todoUpdate: TodoUpdate;
+  isTodoActive?: boolean;
+  viewCache?: ToolCallViewCache;
+  viewCacheKey?: string;
+}) {
+  const { t } = useI18n();
   const items = Array.isArray(todoUpdate?.items) ? todoUpdate.items : [];
+  const doneCount = items.filter((item) =>
+    ["completed", "done", "skipped"].includes((item?.status || "").trim().toLowerCase()),
+  ).length;
+  const totalCount = items.length;
+  const allDone = totalCount > 0 && doneCount === totalCount;
+  const overrideKey = `todo-override:${viewCacheKey || ""}`;
+  const activeSeenKey = `todo-active-seen:${viewCacheKey || ""}`;
+  const [manualExpanded, setManualExpanded] = useState<boolean | undefined>(() => {
+    if (!isTodoActive && viewCache?.expanded.get(activeSeenKey)) {
+      viewCache.expanded.delete(activeSeenKey);
+      viewCache.expanded.delete(overrideKey);
+      return undefined;
+    }
+    return viewCacheKey ? viewCache?.expanded.get(overrideKey) : undefined;
+  });
+  const prevActiveRef = useRef(isTodoActive);
+  const prevOverrideKeyRef = useRef(overrideKey);
+
+  useEffect(() => {
+    if (prevOverrideKeyRef.current !== overrideKey) {
+      prevOverrideKeyRef.current = overrideKey;
+      setManualExpanded(viewCacheKey ? viewCache?.expanded.get(overrideKey) : undefined);
+    }
+  }, [overrideKey, viewCache, viewCacheKey]);
+
+  useEffect(() => {
+    if (!viewCacheKey || !viewCache) return;
+    if (isTodoActive) {
+      viewCache.expanded.set(activeSeenKey, true);
+    } else if (prevActiveRef.current || viewCache.expanded.get(activeSeenKey)) {
+      viewCache.expanded.delete(activeSeenKey);
+      viewCache.expanded.delete(overrideKey);
+      setManualExpanded(undefined);
+    }
+    prevActiveRef.current = isTodoActive;
+  }, [isTodoActive, activeSeenKey, overrideKey, viewCache, viewCacheKey]);
+
+  const expanded = manualExpanded !== undefined ? manualExpanded : isTodoActive;
+  const headerTitle = allDone
+    ? t("todo.completedTitle", { count: totalCount })
+    : t("todo.progressTitle", { done: doneCount, total: totalCount });
+
   return (
     <div
       style={{
@@ -737,50 +810,88 @@ function TodoUpdateCard({ todoUpdate }: { todoUpdate: TodoUpdate }) {
         overflow: "hidden",
       }}
     >
-      <div
+      <button
+        type="button"
+        onClick={() => {
+          const next = !expanded;
+          if (viewCacheKey) {
+            viewCache?.expanded.set(overrideKey, next);
+          }
+          setManualExpanded(next);
+        }}
+        aria-expanded={expanded}
         style={{
+          width: "100%",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: "8px",
           padding: "6px 8px",
           fontSize: "12px",
           fontWeight: 600,
           color: "var(--text-primary)",
-          borderBottom: "1px solid var(--border-color)",
+          background: "transparent",
+          border: "none",
+          borderBottom: expanded ? "1px solid var(--border-color)" : "none",
+          cursor: "pointer",
+          textAlign: "left",
         }}
       >
-        ✅ todos
-      </div>
-      <div
-        style={{
-          padding: "10px",
-          display: "flex",
-          flexDirection: "column",
-          gap: "6px",
-        }}
-      >
-        {items.map((item, index) => {
-          const status = `${item?.status || ""}`.trim().toLowerCase();
-          const content = `${item?.content || ""}`.trim();
-          const activeForm = `${item?.activeForm || ""}`.trim();
-          const label =
-            status === "in_progress" && activeForm
-              ? activeForm
-              : content || activeForm;
-          const checked = status === "completed";
-          return (
-            <div
-              key={`${index}-${label}`}
-              style={{
-                fontSize: "13px",
-                color: "var(--text-primary)",
-                opacity: checked ? 0.78 : 1,
-                textDecoration: checked ? "line-through" : "none",
-              }}
-            >
-              {checked ? "☑" : "☐"} {label}
-              {status === "in_progress" ? " (in progress)" : ""}
-            </div>
-          );
-        })}
-      </div>
+        <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+          ✅ {headerTitle}
+        </span>
+        <span
+          aria-hidden="true"
+          style={{
+            flexShrink: 0,
+            transform: expanded ? "rotate(90deg)" : "rotate(0deg)",
+            transition: "transform 0.2s",
+            color: "var(--text-secondary)",
+            display: "inline-flex",
+            alignItems: "center",
+          }}
+        >
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.25" strokeLinecap="round" strokeLinejoin="round">
+            <polyline points="9 18 15 12 9 6" />
+          </svg>
+        </span>
+      </button>
+      {expanded ? (
+        <div
+          style={{
+            padding: "10px",
+            display: "flex",
+            flexDirection: "column",
+            gap: "6px",
+          }}
+        >
+          {items.map((item, index) => {
+            const status = `${item?.status || ""}`.trim().toLowerCase();
+            const content = `${item?.content || ""}`.trim();
+            const activeForm = `${item?.activeForm || ""}`.trim();
+            const label =
+              status === "in_progress" && activeForm
+                ? activeForm
+                : content || activeForm;
+            const checked = status === "completed" || status === "done" || status === "skipped";
+            const failed = status === "failed";
+            return (
+              <div
+                key={`${index}-${label}`}
+                style={{
+                  fontSize: "13px",
+                  color: failed ? "#dc2626" : "var(--text-primary)",
+                  opacity: checked ? 0.78 : 1,
+                  textDecoration: checked ? "line-through" : "none",
+                }}
+              >
+                {checked ? "☑" : failed ? "✕" : "☐"} {label}
+                {status === "in_progress" ? " (in progress)" : ""}
+              </div>
+            );
+          })}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -1194,8 +1305,8 @@ function AskUserQuestionCard({
 }
 
 function timelineItemSpacing(
-  previous: TimelineItem | null,
-  current: TimelineItem,
+  previous: DisplayTimelineItem | null,
+  current: DisplayTimelineItem,
 ): string {
   if (!previous) {
     return "0";
@@ -1250,6 +1361,7 @@ function SessionViewerInner({
   targetSeqRequestKey = "",
   gitFileStatsByPath = {},
   onFileClick,
+  onOpenInIDEA,
   onRootClick,
   onRemoveRelatedFile,
   onAskUserAnswer,
@@ -1282,6 +1394,7 @@ function SessionViewerInner({
   const scrollEndRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const onFileClickRef = useRef(onFileClick);
+  const onOpenInIDEARef = useRef(onOpenInIDEA);
   const copyResetTimersRef = useRef<Record<string, number>>({});
   const relatedFilesDefaultStateRef = useRef<string>("");
   const userSummaryRootRef = useRef<HTMLDivElement | null>(null);
@@ -1325,15 +1438,19 @@ function SessionViewerInner({
     session?.context_window,
     isAwaiting,
   );
+  const displayTimeline = useMemo(
+    () => buildDisplayTimeline(timeline, isStreaming || isAwaiting, rootPath || undefined),
+    [timeline, isStreaming, isAwaiting, rootPath],
+  );
   const shouldStickToBottomRef = useRef(true);
-  const latestUserIndex = timeline.reduce((last, item, index) => item.type === "user_text" ? index : last, -1);
+  const latestUserIndex = displayTimeline.reduce((last, item, index) => item.type === "user_text" ? index : last, -1);
   const latestCompletedReplyIndex = useMemo(() => {
-    for (let index = timeline.length - 1; index >= 0; index--) {
-      if (timeline[index].type === "assistant_text" &&
-          (timeline[index + 1]?.type === "user_text" || (index === timeline.length - 1 && !isStreaming))) return index;
+    for (let index = displayTimeline.length - 1; index >= 0; index--) {
+      if (displayTimeline[index].type === "assistant_text" &&
+          (displayTimeline[index + 1]?.type === "user_text" || (index === displayTimeline.length - 1 && !isStreaming))) return index;
     }
     return -1;
-  }, [timeline, isStreaming]);
+  }, [displayTimeline, isStreaming]);
   const lastSessionKeyRef = useRef<string | null>(null);
   const targetSeqScrollKeyRef = useRef("");
   const targetSeqFrameRef = useRef<number | null>(null);
@@ -1353,7 +1470,7 @@ function SessionViewerInner({
     const seqIndices = new Map<number, number>();
     const userIndices: number[] = [];
     const pendingQuestionIndices: number[] = [];
-    const rows = timeline.map((item, index) => {
+    const rows = displayTimeline.map((item, index) => {
       const previousUserTime = previousTimestamp;
       if (item.type === "user_text") {
         userIndex += 1;
@@ -1369,14 +1486,17 @@ function SessionViewerInner({
       return { userIndex, previousUserTime };
     });
     return { rows, seqIndices, userIndices, pendingQuestionIndices };
-  }, [timeline]);
-  const virtualized = timeline.length > 100;
+  }, [displayTimeline]);
+  const virtualized = displayTimeline.length > 100;
   const virtualizer = useVirtualizer({
-    count: timeline.length,
+    count: displayTimeline.length,
     getScrollElement: () => scrollRef.current,
     enabled: virtualized,
-    getItemKey: (index) => `${rootId}:${sessionKey}:${timeline[index].id || index}`,
-    estimateSize: (index) => timeline[index].type === "tool" ? 40 : 160,
+    getItemKey: (index) => `${rootId}:${sessionKey}:${displayTimeline[index].id || index}`,
+    estimateSize: (index) => {
+      const t = displayTimeline[index].type;
+      return t === "tool" || t === "thought" || t === "process_group" ? 38 : 160;
+    },
     overscan: 8,
     rangeExtractor: (range) => Array.from(new Set([
       ...defaultRangeExtractor(range), ...timelineNavigation.pendingQuestionIndices,
@@ -1414,6 +1534,10 @@ function SessionViewerInner({
   }, [onFileClick]);
 
   useEffect(() => {
+    onOpenInIDEARef.current = onOpenInIDEA;
+  }, [onOpenInIDEA]);
+
+  useEffect(() => {
     if (typeof window === "undefined") {
       return;
     }
@@ -1444,25 +1568,25 @@ function SessionViewerInner({
   const cumulativeTokenUsage = useMemo(() => {
     let inputTokens = 0;
     let outputTokens = 0;
-    return timeline.map((item) => {
+    return displayTimeline.map((item) => {
       if (item.type === "assistant_text" && item.tokenUsage) {
         inputTokens += Math.max(0, Number(item.tokenUsage.inputTokens || 0));
         outputTokens += Math.max(0, Number(item.tokenUsage.outputTokens || 0));
       }
       return { inputTokens, outputTokens };
     });
-  }, [timeline]);
+  }, [displayTimeline]);
 
   const userMessageSummaries = useMemo(
     () =>
-      timeline
-        .filter((item): item is TimelineItem & { type: "user_text"; id: string; content: string } => item.type === "user_text")
+      displayTimeline
+        .filter((item): item is DisplayTimelineItem & { type: "user_text"; id: string; content: string } => item.type === "user_text")
         .map((item, index) => ({
           id: item.id || `user-${index}`,
           index: index + 1,
           summary: normalizeUserMessageSummary(item.content || "", t("session.emptyMessage")),
         })),
-    [timeline, t],
+    [displayTimeline, t],
   );
   const userSummaryOpen = userSummaryHoverOpen || userSummaryPinnedOpen;
 
@@ -1637,7 +1761,7 @@ function SessionViewerInner({
     if (shouldStickToBottomRef.current) {
       stickSessionToBottom("auto");
     }
-  }, [sessionKey, timeline, isStreaming, streamVersion, slashCommandResult]);
+  }, [sessionKey, displayTimeline, isStreaming, streamVersion, slashCommandResult]);
 
   useEffect(() => {
     const container = scrollRef.current;
@@ -1760,7 +1884,7 @@ function SessionViewerInner({
       return;
     }
     const container = scrollRef.current;
-    if (!container || !timeline.length) {
+    if (!container || !displayTimeline.length) {
       return;
     }
     if (virtualized) {
@@ -1817,7 +1941,7 @@ function SessionViewerInner({
       }, delay);
       targetSeqTimerRefs.current.push(timer);
     });
-  }, [sessionKey, targetSeq, targetSeqRequestKey, timeline, virtualized, virtualizer, timelineNavigation]);
+  }, [sessionKey, targetSeq, targetSeqRequestKey, displayTimeline, virtualized, virtualizer, timelineNavigation]);
 
   const rawRelated = session?.related_files || (session as any)?.outputs || [];
   const relatedFiles = (Array.isArray(rawRelated) ? rawRelated : [])
@@ -1981,7 +2105,7 @@ function SessionViewerInner({
     session.key ||
     session.session_key ||
     "Session";
-  const hasVisibleTimeline = timeline.length > 0;
+  const hasVisibleTimeline = displayTimeline.length > 0;
   const userMetaButtonStyle: React.CSSProperties = {
     width: "18px",
     height: "18px",
@@ -2008,18 +2132,34 @@ function SessionViewerInner({
     `${item.id}\n${item.timestamp || ""}\n${item.content || ""}`;
 
   const renderTimelineItem = (
-    item: TimelineItem,
+    item: DisplayTimelineItem,
     idx: number,
     spacing: string = "0",
   ) => {
     const timelineItemKey = `${rootId}:${sessionKey}:${item.id || `${item.type}-${idx}`}`;
+    if (item.type === "process_group") {
+      return (
+        <div key={timelineItemKey} style={{ marginTop: spacing }}>
+          <ProcessStepGroup
+            group={item}
+            rootPath={rootPath || undefined}
+            rootId={rootId}
+            sessionKey={sessionKey}
+            viewCache={toolViewCache}
+            viewCacheKey={timelineItemKey}
+            getFallbackResult={formatToolCallFallbackResult}
+          />
+        </div>
+      );
+    }
     if (item.type === "thought") {
       return (
         <div key={timelineItemKey} style={{ marginTop: spacing }}>
           <ThinkingBlock
             content={item.content || ""}
-            defaultExpanded={toolViewCache.expanded.get(`thought:${timelineItemKey}`) ?? false}
-            onExpandedChange={(expanded) => toolViewCache.expanded.set(`thought:${timelineItemKey}`, expanded)}
+            isActive={Boolean(item.isThoughtActive)}
+            viewCache={toolViewCache}
+            viewCacheKey={timelineItemKey}
           />
         </div>
       );
@@ -2075,14 +2215,24 @@ function SessionViewerInner({
     if (item.type === "todo") {
       return (
         <div key={timelineItemKey} style={{ marginTop: spacing }}>
-          <TodoUpdateCard todoUpdate={item.todoUpdate} />
+          <TodoUpdateCard
+            todoUpdate={item.todoUpdate}
+            isTodoActive={item.isTodoActive}
+            viewCache={toolViewCache}
+            viewCacheKey={timelineItemKey}
+          />
         </div>
       );
     }
     if (item.type === "plan") {
       return (
         <div key={timelineItemKey} style={{ marginTop: spacing }}>
-          <PlanUpdateCard content={item.planUpdate?.content || ""} rootId={rootId} />
+          <PlanUpdateCard
+            content={item.planUpdate?.content || ""}
+            rootId={rootId}
+            onFileClick={(path) => onFileClickRef.current?.({ path })}
+            onOpenInIDEA={onOpenInIDEA ? (path) => onOpenInIDEARef.current?.(path) : undefined}
+          />
         </div>
       );
     }
@@ -2100,13 +2250,13 @@ function SessionViewerInner({
     const userMessageIndex = isUser
       ? timelineNavigation.rows[idx].userIndex
       : undefined;
-    const next = idx + 1 < timeline.length ? timeline[idx + 1] : null;
+    const next = idx + 1 < displayTimeline.length ? displayTimeline[idx + 1] : null;
     const hasFollowingAssistantFlow =
       !isUser && !!next && next.type !== "user_text";
     const hideAssistantMeta =
       !isUser &&
       (hasFollowingAssistantFlow ||
-        (isStreaming && idx === timeline.length - 1));
+        (isStreaming && idx === displayTimeline.length - 1));
     const time = formatTime(item.timestamp, locale);
     const uploadAttachments = isUser
       ? extractUploadAttachments(item.content || "")
@@ -2152,7 +2302,7 @@ function SessionViewerInner({
       ? formatCostAmount(item.tokenUsage?.costAmount, item.tokenUsage?.costCurrency)
       : "";
     const canForkAgentMessage = !isUser && Number(item.seq || 0) > 0 && !!onForkAgentMessage;
-    const canEditInPlace = isUser && idx === latestUserIndex && !item.pendingAck && !!item.timestamp && session?.type === "chat" && !(session as any)?.closed_at;
+    const canEditInPlace = isUser && idx === latestUserIndex && !item.pendingAck && !item.steered && !!item.timestamp && session?.type === "chat" && !(session as any)?.closed_at;
     const isEditing = isUser && editingMessage?.timestamp === item.timestamp && editingMessage?.original === item.content;
     return (
       <div
@@ -2182,6 +2332,24 @@ function SessionViewerInner({
               minWidth: 0,
             }}
           >
+            {item.steered ? (
+              <span
+                style={{
+                  alignSelf: "flex-end",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  padding: "1px 7px",
+                  borderRadius: "999px",
+                  fontSize: "11px",
+                  fontWeight: 500,
+                  lineHeight: 1.4,
+                  color: "var(--accent-color)",
+                  background: "color-mix(in srgb, var(--accent-color) 12%, transparent)",
+                }}
+              >
+                {t("session.steeredBadge")}
+              </span>
+            ) : null}
             {!isEditing && hasRichUserAttachments ? (
               <div
                 style={{
@@ -2488,6 +2656,7 @@ function SessionViewerInner({
                 content={item.content || ""}
                 root={rootId || undefined}
                 onFileClick={(path) => onFileClickRef.current?.({ path })}
+                onOpenInIDEA={onOpenInIDEA ? (path) => onOpenInIDEARef.current?.(path) : undefined}
               />
             </div>
             {!hideAssistantMeta && (
@@ -2907,6 +3076,7 @@ function SessionViewerInner({
               content={content}
               root={rootId || undefined}
               onFileClick={(path) => onFileClickRef.current?.({ path })}
+              onOpenInIDEA={onOpenInIDEA ? (path) => onOpenInIDEARef.current?.(path) : undefined}
             />
           </div>
         ) : null}
@@ -2995,15 +3165,15 @@ function SessionViewerInner({
                     ref={virtualizer.measureElement}
                     style={{ position: "absolute", top: 0, left: 0, width: "100%", transform: `translateY(${row.start}px)`, display: "flex", flexDirection: "column" }}
                   >
-                    {renderTimelineItem(timeline[row.index], row.index, timelineItemSpacing(row.index > 0 ? timeline[row.index - 1] : null, timeline[row.index]))}
+                    {renderTimelineItem(displayTimeline[row.index], row.index, timelineItemSpacing(row.index > 0 ? displayTimeline[row.index - 1] : null, displayTimeline[row.index]))}
                   </div>
                 ))}
               </div>
-            ) : timeline.map((item, idx) =>
+            ) : displayTimeline.map((item, idx) =>
               renderTimelineItem(
                 item,
                 idx,
-                timelineItemSpacing(idx > 0 ? timeline[idx - 1] : null, item),
+                timelineItemSpacing(idx > 0 ? displayTimeline[idx - 1] : null, item),
               ),
             )}
             {renderSlashCommandResult()}

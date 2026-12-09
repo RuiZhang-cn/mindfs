@@ -737,6 +737,7 @@ func (h *WSHandler) submitSessionMessage(job sessionMessageJob) bool {
 		})
 		if queued {
 			streamHub.BroadcastSessionQueueUpdated(job.RootID, job.Key, queue)
+			go h.AppContext.TrySteerSessionQueue(job.RootID, job.Key)
 			return true
 		}
 	}
@@ -943,6 +944,10 @@ func (h *WSHandler) runSessionMessage(job sessionMessageJob) {
 				return
 			}
 			h.AppContext.BroadcastSessionUpdate(rootID, key, update)
+			if (update.Type == agenttypes.EventTypeToolUpdate || update.Type == agenttypes.EventTypeThoughtChunk) &&
+				streamHub.HasSteerableQueuedMessages(key) {
+				go h.AppContext.TrySteerSessionQueue(rootID, key)
+			}
 		},
 		OnAgentDefaultsChanged: func(agentName string) {
 			h.AppContext.BroadcastAgentStatusChanged(agentName)
@@ -1122,6 +1127,7 @@ func (h *WSHandler) handleSessionQueueUpdate(_ context.Context, conn *websocket.
 	streamHub := h.AppContext.GetSessionStreamHub()
 	queue := streamHub.UpdateQueuedSessionMessage(key, queueID, content)
 	streamHub.BroadcastSessionQueueUpdated(rootID, key, queue)
+	go h.AppContext.TrySteerSessionQueue(rootID, key)
 	if req.ID != "" {
 		h.sendWSAccepted(conn, clientID, req.ID, rootID, key)
 	}
@@ -1276,6 +1282,10 @@ func updateToEvent(update agenttypes.Event) *StreamEvent {
 			return &StreamEvent{Type: "recovery", Data: recovery}
 		}
 		return &StreamEvent{Type: "recovery", Data: agenttypes.RecoveryStatus{}}
+	case agenttypes.EventTypeSteerMessage:
+		if msg, ok := update.Data.(agenttypes.SteeredUserMessage); ok {
+			return &StreamEvent{Type: "steer_message", Data: msg}
+		}
 	}
 	return nil
 }

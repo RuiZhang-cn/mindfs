@@ -135,3 +135,5 @@ func systemdQuote(value string) string {
 func xmlEscape(value string) string {
 	return strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", "\"", "&quot;", "'", "&apos;").Replace(value)
 }
+
+func configureAutoStartShellCommand(cmd *exec.Cmd) {}

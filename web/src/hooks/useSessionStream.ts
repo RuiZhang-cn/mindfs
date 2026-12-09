@@ -10,6 +10,7 @@ import {
 } from "../services/session";
 import { translateNow } from "../i18n";
 import { isPlaceholderAssistantText } from "../services/assistantText";
+import { settleRunningTools } from "../components/stream/toolCallModel";
 
 type ExchangeLike = {
   seq?: number;
@@ -21,6 +22,7 @@ type ExchangeLike = {
   fast_service?: string;
   content?: string;
   thought_id?: string;
+  steer_id?: string;
   context_window?: {
     totalTokens: number;
     modelContextWindow: number;
@@ -48,6 +50,7 @@ export type TimelineItem =
       effort?: string;
       fastService?: string;
       pendingAck?: boolean;
+      steered?: boolean;
       seq?: number;
       contextWindow?: {
         totalTokens: number;
@@ -114,29 +117,6 @@ function normalizeToolCall(input: ToolCall): ToolCall {
     callId,
     status: normalizeToolCallStatus(raw.status),
   };
-}
-
-function settleRunningTools(items: TimelineItem[]): TimelineItem[] {
-  return items.map((item) => {
-    if (item.type !== "tool") return item;
-    const kind = (item.toolCall.kind || "").toLowerCase();
-    if (kind === "ask_user" || kind === "task") return item;
-    const status = (item.toolCall.status || "").toLowerCase();
-    if (
-      status === "running" ||
-      status === "in_progress" ||
-      status === "pending"
-    ) {
-      return {
-        ...item,
-        toolCall: {
-          ...item.toolCall,
-          status: "complete",
-        },
-      };
-    }
-    return item;
-  });
 }
 
 function assistantSegmentItem(
@@ -275,6 +255,24 @@ function buildAssistantTimeline(
         type: "compact",
         compactNotice: aux.compact,
         timestamp: ex.timestamp,
+      });
+      segmentIndex += 1;
+    } else if (aux.steer && aux.steer.content) {
+      out.push({
+        id:
+          aux.steer.id ||
+          stableTimelineID(
+            "steer",
+            index * 1000 + segmentIndex,
+            aux.steer.content,
+            aux.steer.timestamp || ex.timestamp,
+            ex.agent,
+          ),
+        type: "user_text",
+        content: aux.steer.content,
+        timestamp: aux.steer.timestamp || ex.timestamp,
+        agent: ex.agent,
+        steered: true,
       });
       segmentIndex += 1;
     } else if (aux.toolcall) {
@@ -420,6 +418,18 @@ function buildBaseTimeline(
         compactNotice: ex.compactNotice,
         timestamp: ex.timestamp,
       });
+      continue;
+    }
+    if (role === "steer") {
+      if (!content) continue;
+      out.push({
+        id: ex.steer_id || stableTimelineID("steer", index, content, ex.timestamp, ex.agent),
+        type: "user_text",
+        content,
+        timestamp: ex.timestamp,
+        agent: ex.agent,
+        steered: true,
+      });
     }
   }
   return out;
@@ -530,7 +540,8 @@ export function useSessionStream(
 
   // Viewport-only rerenders must not look like new session content to the
   // viewer's tail-following effect.
-  const timeline = useMemo(() => settleRunningTools(baseTimeline), [baseTimeline]);
+  const activeTurn = isStreaming || sessionPending;
+  const timeline = useMemo(() => settleRunningTools(baseTimeline, activeTurn), [baseTimeline, activeTurn]);
 
   return {
     timeline,

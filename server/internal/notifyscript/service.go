@@ -120,7 +120,9 @@ func (s *Service) shouldSend(eventID string) bool {
 
 func commandForScript(ctx context.Context, script string) *exec.Cmd {
 	name, args := commandSpecForScript(runtime.GOOS, script)
-	return exec.CommandContext(ctx, name, args...)
+	cmd := exec.CommandContext(ctx, name, args...)
+	configureNotifyCommand(cmd)
+	return cmd
 }
 
 func commandSpecForScript(goos, script string) (string, []string) {

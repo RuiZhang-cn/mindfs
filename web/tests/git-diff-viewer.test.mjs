@@ -4,6 +4,7 @@ import {
   buildDiffLines,
   buildSideBySideRows,
   buildUnifiedRows,
+  formatStructuredDiffMarkdown,
   getInlineDiffSegments,
 } from "../src/components/gitDiffModel.ts";
 
@@ -135,3 +136,64 @@ assert.equal(
   insertedArgument.some((segment) => segment.kind === "ctx" && segment.text.includes("job.User.Content")),
   true,
 );
+
+{
+  // Large full-file edit (16,000 lines, 2 lines inserted in the middle) must emit only compact hunks quickly.
+  const baseLines = Array.from({ length: 16_000 }, (_, i) => `const line_${i + 1} = ${i + 1};`);
+  const oldText = baseLines.join("\n");
+  const nextLines = [...baseLines];
+  nextLines.splice(8_000, 0, "const added_a = true;", "const added_b = false;");
+  const newText = nextLines.join("\n");
+
+  const start = performance.now();
+  const markdown = formatStructuredDiffMarkdown("web/src/App.tsx", oldText, newText);
+  const body = markdown.replace(/^~+diff\n/, "").replace(/\n~+$/, "");
+  const codeRows = buildDiffCodeRows(body);
+  const elapsedMs = performance.now() - start;
+
+  assert.equal(elapsedMs < 500, true, `expected compact hunk diff under 500ms, got ${elapsedMs}ms`);
+  assert.equal(body.split("\n").length < 25, true);
+  assert.equal(body.includes("added_a"), true);
+  assert.equal(body.includes("line_1 = 1"), false);
+  assert.deepEqual(
+    codeRows.filter((row) => row.kind === "add").map((row) => row.text),
+    ["const added_a = true;", "const added_b = false;"],
+  );
+}
+
+{
+  // Oversized contiguous delete+add block (> 40,000 cells) must bypass quadratic DP without OOM.
+  const delBlock = Array.from({ length: 500 }, (_, i) => `-old_${i}`);
+  const addBlock = Array.from({ length: 500 }, (_, i) => `+new_${i}`);
+  const giantDiff = ["@@ -1,500 +1,500 @@", ...delBlock, ...addBlock].join("\n");
+
+  const start = performance.now();
+  const sideRows = buildSideBySideRows(buildDiffLines(giantDiff));
+  const codeRows = buildDiffCodeRows(giantDiff);
+  const elapsedMs = performance.now() - start;
+
+  assert.equal(elapsedMs < 200, true, `expected bounded fallback under 200ms, got ${elapsedMs}ms`);
+  assert.equal(sideRows.filter((row) => row.kind === "change").length, 500);
+  assert.equal(codeRows.filter((row) => row.kind === "add").length, 500);
+}
+
+{
+  // Very long single lines fall back immediately in inline diffing.
+  const longOld = "a".repeat(5_000);
+  const longNew = "b".repeat(5_000);
+  assert.deepEqual(getInlineDiffSegments(longOld, longNew), [
+    { kind: "del", text: longOld },
+    { kind: "add", text: longNew },
+  ]);
+}
+
+{
+  // Content containing ~~~ must use a longer tilde fence so markdown blocks stay intact.
+  const markdown = formatStructuredDiffMarkdown(
+    "README.md",
+    "title\n~~~md\nhello\n~~~\n",
+    "title\n~~~md\nhello world\n~~~\n",
+  );
+  assert.equal(markdown.startsWith("~~~~diff\n"), true);
+  assert.equal(markdown.endsWith("\n~~~~"), true);
+}

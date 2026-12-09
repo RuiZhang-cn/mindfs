@@ -1,7 +1,21 @@
 import React, { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { sessionService, type ToolCall, type ToolCallContentItem, type ToolCallLocation } from "../../services/session";
+import { formatStructuredDiffMarkdown } from "../gitDiffModel";
 import { MarkdownViewer } from "../MarkdownViewer";
 import { useI18n } from "../../i18n";
+import {
+  basename,
+  buildExecuteOutputText,
+  classifyTextSectionKind,
+  extractToolDurationMs,
+  formatCompactBytes,
+  formatToolCallHeader,
+  formatToolDuration,
+  formatToolInputForDisplay,
+  hasRenderableToolContent,
+  mergeLoadedToolCallMeta,
+  normalizeDisplayPath,
+} from "./toolCallModel";
 
 type ToolCallCardProps = {
   kind?: string;
@@ -16,6 +30,7 @@ type ToolCallCardProps = {
   rootId?: string | null;
   sessionKey?: string | null;
   defaultExpanded?: boolean;
+  variant?: "card" | "tree";
   viewCache?: ToolCallViewCache;
   viewCacheKey?: string;
   getFallbackResult?: (toolCall: Partial<ToolCall>) => string;
@@ -28,13 +43,8 @@ export type ToolCallViewCache = {
 
 type DetailSection =
   | { type: "diff"; path: string; markdown: string }
-  | { type: "text"; markdown: string };
-
-function basename(path: string): string {
-  const normalized = (path || "").replace(/\\/g, "/");
-  const parts = normalized.split("/");
-  return parts[parts.length - 1] || path;
-}
+  | { type: "markdown"; markdown: string }
+  | { type: "code"; text: string };
 
 function shouldPreserveDisplayStatus(current?: string, incoming?: string): boolean {
   const currentStatus = (current || "").toLowerCase();
@@ -402,17 +412,92 @@ function AnsiOutput({ text, onRendered }: { text: string; onRendered?: () => voi
   );
 }
 
+function CodeTextBlock({ text, marginTop = "10px" }: { text: string; marginTop?: string }) {
+  return (
+    <div
+      style={{
+        marginTop,
+        padding: "8px",
+        borderRadius: "8px",
+        background: "rgba(148, 163, 184, 0.12)",
+        border: "1px solid rgba(148, 163, 184, 0.28)",
+        overflowX: "auto",
+        overflowY: "hidden",
+        width: "100%",
+        boxSizing: "border-box",
+        WebkitOverflowScrolling: "touch",
+      }}
+    >
+      <pre
+        style={{
+          margin: 0,
+          minWidth: "max-content",
+          color: "var(--mindfs-code-text, var(--text-primary))",
+          fontFamily: terminalFontFamily,
+          fontSize: "12px",
+          lineHeight: 1.55,
+          tabSize: 8,
+          whiteSpace: "pre",
+        }}
+      >
+        {text}
+      </pre>
+    </div>
+  );
+}
+
+function ErrorNoticeBlock({ text }: { text: string }) {
+  return (
+    <div
+      style={{
+        marginTop: "10px",
+        padding: "8px",
+        borderRadius: "8px",
+        background: "rgba(239, 68, 68, 0.08)",
+        border: "1px solid rgba(239, 68, 68, 0.28)",
+        minWidth: 0,
+      }}
+    >
+      <pre
+        style={{
+          margin: 0,
+          color: "#ef4444",
+          fontFamily: terminalFontFamily,
+          fontSize: "12px",
+          lineHeight: 1.5,
+          whiteSpace: "pre-wrap",
+          overflowWrap: "anywhere",
+          wordBreak: "break-word",
+        }}
+      >
+        {text}
+      </pre>
+    </div>
+  );
+}
+
 function ExecuteToolDetails({
   command,
   output,
+  error,
+  loading,
+  loadFailed,
+  loadingLabel,
+  loadFailedLabel,
   onOutputRendered,
 }: {
   command: string;
   output: string;
+  error?: string;
+  loading?: boolean;
+  loadFailed?: boolean;
+  loadingLabel?: string;
+  loadFailedLabel?: string;
   onOutputRendered?: () => void;
 }) {
   const hasCommand = command.length > 0;
   const hasOutput = output.trim().length > 0;
+  const hasError = Boolean(error && error.trim().length > 0);
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "10px", marginTop: "10px", minWidth: 0 }}>
       {hasCommand ? (
@@ -441,7 +526,14 @@ function ExecuteToolDetails({
           </pre>
         </div>
       ) : null}
-      {hasOutput ? <AnsiOutput text={output} onRendered={onOutputRendered} /> : null}
+      {hasError ? <ErrorNoticeBlock text={error!.trim()} /> : null}
+      {hasOutput ? (
+        <AnsiOutput text={output} onRendered={onOutputRendered} />
+      ) : loading ? (
+        <div style={{ fontSize: "12px", color: "var(--text-secondary)" }}>{loadingLabel}</div>
+      ) : loadFailed && !hasError ? (
+        <div style={{ fontSize: "12px", color: "var(--text-secondary)" }}>{loadFailedLabel}</div>
+      ) : null}
     </div>
   );
 }
@@ -459,11 +551,13 @@ export const ToolCallCard = memo(function ToolCallCard({
   rootId,
   sessionKey,
   defaultExpanded = false,
+  variant = "card",
   viewCache,
   viewCacheKey,
   getFallbackResult,
 }: ToolCallCardProps) {
   const { t } = useI18n();
+  const mountTimeRef = useRef<number>(Date.now());
   const expansionKey = viewCacheKey || _callId;
   const [expanded, setExpandedState] = useState(() => viewCache?.expanded.get(expansionKey) ?? defaultExpanded);
   const setExpanded = (value: boolean) => {
@@ -491,10 +585,10 @@ export const ToolCallCard = memo(function ToolCallCard({
     : loadedToolCall?.status || status;
   const effectiveContent = loadedToolCall?.content || content;
   const effectiveLocations = loadedToolCall?.locations || locations;
-  const effectiveMeta =
-    loadedToolCall?.meta || meta
-      ? { ...(loadedToolCall?.meta || {}), ...(meta || {}) }
-      : undefined;
+  const effectiveMeta = useMemo(
+    () => mergeLoadedToolCallMeta(meta, loadedToolCall?.meta),
+    [meta, loadedToolCall?.meta],
+  );
   const labelKind = (effectiveKind || "").trim();
   const labelTitle = (effectiveTitle || "").trim();
   const normalizedKind = labelKind.toLowerCase();
@@ -511,34 +605,61 @@ export const ToolCallCard = memo(function ToolCallCard({
   const executeOutputText = useMemo(
     () => {
       if (!expanded) return "";
-      const contentText = (effectiveContent || []).map((item) => ("text" in item ? item.text || "" : "")).join("");
-      if (contentText) return contentText;
-      if (!result) return "";
-      const rawInput = stringMeta(effectiveMeta, "input");
-      return result === rawInput || result === executeCommand ? "" : result;
+      return buildExecuteOutputText({
+        content: effectiveContent,
+        result,
+        meta: effectiveMeta,
+        executeCommand,
+      });
     },
     [expanded, effectiveContent, effectiveMeta, executeCommand, result],
   );
-  const hasContent = !!(effectiveContent && effectiveContent.length > 0);
+  const hasExplicitNoDetails = effectiveMeta?.noDetails === true;
+  const errorText = stringMeta(effectiveMeta, "error");
+  const hasContent = hasRenderableToolContent(effectiveContent);
   const hasLocations = !!(effectiveLocations && effectiveLocations.length > 0);
-  const hasResult = !!suppliedResult || (!!getFallbackResult && Boolean(meta?.input || meta?.output));
+  const hasResult = !!suppliedResult || (!!getFallbackResult && Boolean(effectiveMeta?.input || effectiveMeta?.output));
   const hasExecuteCommand = executeCommand.length > 0;
   const hasExecuteOutput = executeOutputText.trim().length > 0;
   const hasUserShellOutput = userShellText.trim().length > 0;
   const hasCollabDetails = isCollabTool && !isCollabWait && Boolean(effectiveMeta?.prompt);
-  const canLoadDetails = Boolean(rootId && sessionKey && _callId);
-  const needsRemoteDetails = canLoadDetails && (isUserShell ? !hasUserShellOutput : isExecute ? !hasExecuteOutput : !hasContent);
+  const hasInputPreview = Boolean(
+    !hasExplicitNoDetails &&
+      effectiveMeta &&
+      typeof effectiveMeta.input === "string" &&
+      effectiveMeta.input.trim() &&
+      effectiveMeta.input.trim() !== "{}" &&
+      normalizedKind !== "read" &&
+      normalizedKind !== "execute" &&
+      normalizedKind !== "ask_user",
+  );
+  const hasCompactedInput = Boolean(
+    !hasExplicitNoDetails &&
+      effectiveMeta?.inputCompacted === true &&
+      normalizedKind !== "read" &&
+      normalizedKind !== "execute" &&
+      normalizedKind !== "ask_user",
+  );
+  const canLoadDetails = Boolean(rootId && sessionKey && _callId) && !hasExplicitNoDetails;
+  const missingCompactedInput = Boolean(meta?.inputCompacted) && !loadedToolCall?.meta?.input;
+  const needsRemoteDetails =
+    canLoadDetails &&
+    (isUserShell
+      ? !hasUserShellOutput
+      : isExecute
+      ? !hasExecuteOutput
+      : (!hasContent && !errorText) || missingCompactedInput);
   const hasDetails =
     (isUserShell
-      ? hasUserShellOutput || hasContent
+      ? hasUserShellOutput || hasContent || Boolean(errorText)
       : isExecute
-      ? hasExecuteCommand || hasExecuteOutput || hasContent
-      : hasContent || hasLocations || hasResult || hasCollabDetails) || canLoadDetails;
+      ? hasExecuteCommand || hasExecuteOutput || hasContent || Boolean(errorText)
+      : hasContent || hasLocations || hasResult || hasCollabDetails || Boolean(errorText) || hasInputPreview || hasCompactedInput) || canLoadDetails;
   const icon = renderToolIcon(normalizedKind);
   const normalizedStatus = (effectiveStatus || "").toLowerCase();
   const detailSections = useMemo(() => {
     if (!expanded) return [];
-    const sections = buildDetailSections(effectiveContent, effectiveLocations, rootPath);
+    const sections = buildDetailSections(effectiveContent, effectiveLocations, rootPath, normalizedKind);
     if (sections.length > 0 || !result || !isDiffLikeText(result)) {
       return sections;
     }
@@ -550,12 +671,15 @@ export const ToolCallCard = memo(function ToolCallCard({
         markdown: `~~~diff\n${result.trim()}\n~~~`,
       },
     ];
-  }, [expanded, effectiveContent, effectiveLocations, result, rootPath]);
+  }, [expanded, effectiveContent, effectiveLocations, result, rootPath, normalizedKind]);
+  const hasDiffSection = detailSections.some((section) => section.type === "diff");
+  const hasAnyDiffItem = (effectiveContent || []).some((item) => item.type === "diff");
   const isFileChange =
     normalizedKind === "edit" ||
     normalizedKind === "delete" ||
     normalizedKind === "move" ||
-    detailSections.some((section) => section.type === "diff");
+    hasDiffSection ||
+    hasAnyDiffItem;
   const fileNames = useMemo(() => {
     const diffNames = (effectiveContent || [])
       .map((item) => basename(normalizeDisplayPath(item.path || "", rootPath)))
@@ -565,21 +689,107 @@ export const ToolCallCard = memo(function ToolCallCard({
       .filter(Boolean);
     return Array.from(new Set([...diffNames, ...locationNames]));
   }, [effectiveContent, effectiveLocations, rootPath]);
-  const displayTitle = isFileChange && labelTitle.toLowerCase() === "file_change" ? "" : labelTitle;
-  const displayFileNames = fileNames.filter((name) => name !== displayTitle && name !== basename(displayTitle));
-  const label = isUserShell
-    ? String(effectiveMeta?.command || displayTitle || "command")
-    : isCollabTool
-    ? displayTitle || collabToolName || "subagent"
-    : isFileChange
-    ? displayTitle
-    : displayTitle || "tool";
-  const isRunning = normalizedStatus === "running" || normalizedStatus === "in_progress";
+  const header = useMemo(
+    () =>
+      formatToolCallHeader({
+        kind: labelKind,
+        title: labelTitle,
+        locations: effectiveLocations,
+        meta: effectiveMeta,
+        rootPath,
+        isUserShell,
+        isCollabTool,
+        collabToolName,
+        isFileChange,
+      }),
+    [labelKind, labelTitle, effectiveLocations, effectiveMeta, rootPath, isUserShell, isCollabTool, collabToolName, isFileChange],
+  );
+  const displayFileNames = fileNames.filter(
+    (name) => name !== header.primary && name !== labelTitle && name !== basename(labelTitle),
+  );
+  const isRunning = normalizedStatus === "running" || normalizedStatus === "in_progress" || normalizedStatus === "pending";
   const isComplete = normalizedStatus === "complete" || normalizedStatus === "success";
   const isFailed = normalizedStatus === "failed" || normalizedStatus === "error";
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  useEffect(() => {
+    if (!isRunning) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isRunning]);
+  const startedAtMs =
+    typeof effectiveMeta?.startedAtMs === "number" &&
+    Number.isFinite(effectiveMeta.startedAtMs) &&
+    effectiveMeta.startedAtMs > 0
+      ? effectiveMeta.startedAtMs
+      : mountTimeRef.current;
+  const receivedBytes =
+    typeof effectiveMeta?.receivedBytes === "number" &&
+    Number.isFinite(effectiveMeta.receivedBytes) &&
+    effectiveMeta.receivedBytes > 0
+      ? effectiveMeta.receivedBytes
+      : 0;
+  const updatedAtMs =
+    typeof effectiveMeta?.updatedAtMs === "number" &&
+    Number.isFinite(effectiveMeta.updatedAtMs) &&
+    effectiveMeta.updatedAtMs > 0
+      ? effectiveMeta.updatedAtMs
+      : 0;
+  const completedDurationMs = useMemo(
+    () => (!isRunning ? extractToolDurationMs(effectiveMeta, effectiveContent, result) : null),
+    [isRunning, effectiveMeta, effectiveContent, result],
+  );
+  const runningElapsedMs = isRunning ? Math.max(0, nowMs - startedAtMs) : null;
+  const durationText = isRunning
+    ? formatToolDuration(runningElapsedMs)
+    : completedDurationMs !== null && completedDurationMs >= 100
+      ? formatToolDuration(completedDurationMs)
+      : "";
+  const bytesText = isRunning && receivedBytes > 0 ? formatCompactBytes(receivedBytes) : "";
+  const metricText = [bytesText, durationText].filter(Boolean).join(" · ");
+  const metricTooltip = (() => {
+    const parts: string[] = [];
+    if (bytesText) {
+      parts.push(t("tool.receivedBytes", { bytes: bytesText }));
+    }
+    if (updatedAtMs > 0) {
+      try {
+        const formatted = new Date(updatedAtMs).toLocaleTimeString([], {
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+          hour12: false,
+        });
+        parts.push(t("tool.lastActiveAt", { time: formatted }));
+      } catch {
+        // Ignore invalid timestamp formatting.
+      }
+    }
+    return parts.join(" · ");
+  })();
+  const isTree = variant === "tree";
+  const isTreeCollapsed = isTree && !expanded;
   const progressText = toolProgressText(effectiveMeta);
   const showProgress = Boolean(progressText);
   const hasStructuredDetails = detailSections.length > 0;
+  const inputDisplay = useMemo(
+    () => (expanded ? formatToolInputForDisplay(normalizedKind, effectiveMeta, { hasDiff: hasDiffSection }) : null),
+    [expanded, normalizedKind, effectiveMeta, hasDiffSection],
+  );
+  const outputFallbackText = useMemo(() => {
+    if (!expanded || hasStructuredDetails) return "";
+    const metaOutput = stringMeta(effectiveMeta, "output");
+    if (metaOutput) return metaOutput;
+    const rawInput = stringMeta(effectiveMeta, "input");
+    if (result && result !== rawInput) return result;
+    return "";
+  }, [expanded, hasStructuredDetails, effectiveMeta, result]);
+  const readStartLine = useMemo(() => {
+    const raw = effectiveMeta?.startLine;
+    return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : undefined;
+  }, [effectiveMeta]);
   useEffect(() => {
     if (!hasDetails) {
       setExpanded(false);
@@ -667,25 +877,52 @@ export const ToolCallCard = memo(function ToolCallCard({
       style={{
         width: "100%",
         minWidth: 0,
-        borderRadius: "10px",
-        border: isFileChange ? "1px solid rgba(59, 130, 246, 0.22)" : "1px solid var(--border-color)",
-        background: isFileChange
-          ? "linear-gradient(180deg, rgba(59, 130, 246, 0.08), rgba(59, 130, 246, 0.03))"
-          : "var(--content-bg)",
-        boxShadow: isFileChange ? "inset 0 1px 0 rgba(255,255,255,0.35)" : "none",
+        borderRadius: isTreeCollapsed ? "6px" : "10px",
+        border: isTreeCollapsed
+          ? "1px solid transparent"
+          : isFileChange
+            ? "1px solid rgba(59, 130, 246, 0.22)"
+            : "1px solid rgba(148, 163, 184, 0.22)",
+        background: isTreeCollapsed
+          ? "transparent"
+          : isFileChange
+            ? "linear-gradient(180deg, rgba(59, 130, 246, 0.08), rgba(59, 130, 246, 0.03))"
+            : "var(--content-bg)",
+        boxShadow: !isTree && isFileChange ? "inset 0 1px 0 rgba(255,255,255,0.35)" : "none",
         overflow: "hidden",
+        transition: "background 0.15s, border-color 0.15s",
       }}
     >
       <button
         type="button"
+        title={header.tooltip || undefined}
         onClick={hasDetails ? () => setExpanded(!expanded) : undefined}
+        onMouseEnter={
+          isTreeCollapsed && hasDetails
+            ? (e) => {
+                e.currentTarget.style.background = "rgba(148, 163, 184, 0.08)";
+              }
+            : undefined
+        }
+        onMouseLeave={
+          isTreeCollapsed && hasDetails
+            ? (e) => {
+                e.currentTarget.style.background = "transparent";
+              }
+            : undefined
+        }
         style={{
           width: "100%",
           display: "flex",
           alignItems: "center",
           justifyContent: "flex-start",
-          padding: "6px 8px",
-          background: isFileChange ? "rgba(59, 130, 246, 0.04)" : "none",
+          padding: isTree ? "4px 6px" : "6px 8px",
+          borderRadius: isTreeCollapsed ? "6px" : undefined,
+          background: isTreeCollapsed
+            ? "transparent"
+            : isFileChange
+              ? "rgba(59, 130, 246, 0.04)"
+              : "none",
           border: "none",
           cursor: hasDetails ? "pointer" : "default",
           fontSize: "12px",
@@ -695,9 +932,36 @@ export const ToolCallCard = memo(function ToolCallCard({
       >
         <span style={{ display: "flex", alignItems: "center", gap: "6px", minWidth: 0, flex: 1 }}>
           <span>{icon}</span>
-          {label ? (
-            <span style={{ fontWeight: 500, color: "var(--text-primary)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", maxWidth: "100%", minWidth: 0 }}>
-              {label}
+          {header.primary ? (
+            <span
+              style={{
+                fontWeight: 500,
+                color: "var(--text-primary)",
+                whiteSpace: "nowrap",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                maxWidth: header.secondary ? "65%" : "100%",
+                minWidth: 0,
+                flexShrink: header.secondary ? 0 : 1,
+              }}
+            >
+              {header.primary}
+            </span>
+          ) : null}
+          {header.secondary ? (
+            <span
+              style={{
+                fontSize: "11px",
+                color: "var(--text-secondary)",
+                whiteSpace: "nowrap",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                minWidth: 0,
+                flex: 1,
+                textAlign: "left",
+              }}
+            >
+              {header.secondary}
             </span>
           ) : null}
           {isFileChange && displayFileNames.length > 0 ? (
@@ -724,26 +988,66 @@ export const ToolCallCard = memo(function ToolCallCard({
           style={{
             display: "flex",
             alignItems: "center",
-            gap: "3px",
+            gap: "4px",
             flexShrink: 0,
             whiteSpace: "nowrap",
           }}
         >
+          {metricText ? (
+            <span
+              title={metricTooltip || undefined}
+              style={{
+                fontSize: "11px",
+                color: "var(--text-secondary)",
+                fontVariantNumeric: "tabular-nums",
+                marginRight: "2px",
+              }}
+            >
+              {metricText}
+            </span>
+          ) : null}
           {isRunning && (
             <span
+              aria-label="running"
               style={{
-                width: "6px",
-                height: "6px",
+                width: "7px",
+                height: "7px",
                 borderRadius: "50%",
                 background: "#f59e0b",
                 animation: "pulse 1s infinite",
               }}
             />
           )}
+          {isComplete && (
+            <svg
+              width="12"
+              height="12"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="#22c55e"
+              strokeWidth="2.4"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <polyline points="20 6 9 17 4 12" />
+            </svg>
+          )}
           {isFailed && (
-            <span style={{ color: statusColor, fontSize: "12px", lineHeight: 1 }}>
-              ✕
-            </span>
+            <svg
+              width="12"
+              height="12"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke={statusColor}
+              strokeWidth="2.4"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <line x1="18" y1="6" x2="6" y2="18" />
+              <line x1="6" y1="6" x2="18" y2="18" />
+            </svg>
           )}
         </span>
         {hasDetails && (
@@ -782,63 +1086,111 @@ export const ToolCallCard = memo(function ToolCallCard({
             <ExecuteToolDetails
               command={executeCommand}
               output={executeOutputText}
+              error={errorText}
+              loading={loadingDetails && !hasExecuteOutput}
+              loadFailed={detailLoadFailed && !hasExecuteOutput}
+              loadingLabel={t("common.loading")}
+              loadFailedLabel={t("common.loadingFailed")}
             />
           ) : loadingDetails ? (
             <div style={{ marginTop: "10px", fontSize: "12px", color: "var(--text-secondary)" }}>{t("common.loading")}</div>
-          ) : detailLoadFailed && !hasContent && !hasLocations && !hasResult && !hasCollabDetails ? (
+          ) : detailLoadFailed && !hasContent && !hasLocations && !hasResult && !hasCollabDetails && !errorText && !inputDisplay ? (
             <div style={{ marginTop: "10px", fontSize: "12px", color: "var(--text-secondary)" }}>{t("common.loadingFailed")}</div>
           ) : isCollabTool ? (
             <CollabToolDetails meta={effectiveMeta} rootId={rootId} />
-          ) : hasStructuredDetails ? (
-            <div style={{ display: "flex", flexDirection: "column", gap: "14px", marginTop: "10px" }}>
-              {detailSections.map((section, index) => (
-                <div key={`${section.type}-${index}`} style={{ minWidth: 0 }}>
-                  {section.type === "diff" ? (
-                    <>
-                      <div
-                        style={{
-                          marginBottom: "6px",
-                          fontSize: "12px",
-                          fontWeight: 600,
-                          color: "var(--text-primary)",
-                          wordBreak: "break-all",
-                        }}
-                      >
-                        {section.path}
-                      </div>
-                      <MarkdownViewer content={section.markdown} root={rootId || undefined} />
-                    </>
+          ) : (
+            <>
+              {errorText ? <ErrorNoticeBlock text={errorText} /> : null}
+              {inputDisplay ? (
+                <div style={{ marginTop: "10px", minWidth: 0 }}>
+                  <div style={{ fontSize: "11px", fontWeight: 600, color: "var(--text-secondary)", marginBottom: "4px" }}>
+                    {t("tool.input")}
+                  </div>
+                  {inputDisplay.asMarkdown ? (
+                    <MarkdownViewer content={inputDisplay.text} root={rootId || undefined} />
                   ) : (
-                    <MarkdownViewer content={section.markdown} root={rootId || undefined} />
+                    <CodeTextBlock text={inputDisplay.text} marginTop="0" />
                   )}
                 </div>
-              ))}
-            </div>
-          ) : hasLocations ? (
-            <div
-              style={{
-                marginTop: "10px",
-                fontSize: "11px",
-                color: "var(--text-secondary)",
-                display: "flex",
-                flexDirection: "column",
-                gap: "2px",
-                minWidth: 0,
-              }}
-            >
-              {effectiveLocations!.slice(0, 3).map((loc, idx) => (
-                <div
-                  key={`${loc.path}-${loc.line ?? 0}-${idx}`}
-                  style={{ wordBreak: "break-all", whiteSpace: "normal" }}
-                >
-                  {normalizeDisplayPath(loc.path, rootPath)}
-                  {typeof loc.line === "number" ? `:${loc.line}` : ""}
+              ) : null}
+              {hasStructuredDetails ? (
+                <div style={{ display: "flex", flexDirection: "column", gap: "14px", marginTop: "10px" }}>
+                  {detailSections.map((section, index) => (
+                    <div key={`${section.type}-${index}`} style={{ minWidth: 0 }}>
+                      {section.type === "diff" ? (
+                        <>
+                          <div
+                            style={{
+                              marginBottom: "6px",
+                              fontSize: "12px",
+                              fontWeight: 600,
+                              color: "var(--text-primary)",
+                              wordBreak: "break-all",
+                            }}
+                          >
+                            {section.path}
+                          </div>
+                          <MarkdownViewer content={section.markdown} root={rootId || undefined} />
+                        </>
+                      ) : section.type === "markdown" ? (
+                        <MarkdownViewer content={section.markdown} root={rootId || undefined} />
+                      ) : (
+                        <CodeTextBlock text={section.text} marginTop="0" />
+                      )}
+                    </div>
+                  ))}
                 </div>
-              ))}
-              {effectiveLocations!.length > 3 && <div>{t("common.moreLocations", { count: effectiveLocations!.length - 3 })}</div>}
-            </div>
-          ) : null}
-          {!hasStructuredDetails && hasResult && <MarkdownViewer content={result || ""} root={rootId || undefined} />}
+              ) : (
+                <>
+                  {hasLocations ? (
+                    <div
+                      style={{
+                        marginTop: "10px",
+                        fontSize: "11px",
+                        color: "var(--text-secondary)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: "2px",
+                        minWidth: 0,
+                      }}
+                    >
+                      {effectiveLocations!.slice(0, 3).map((loc, idx) => {
+                        const lineNum = typeof loc.line === "number" ? loc.line : idx === 0 ? readStartLine : undefined;
+                        return (
+                          <div
+                            key={`${loc.path}-${lineNum ?? 0}-${idx}`}
+                            style={{ wordBreak: "break-all", whiteSpace: "normal" }}
+                          >
+                            {normalizeDisplayPath(loc.path, rootPath)}
+                            {typeof lineNum === "number" ? `:${lineNum}` : ""}
+                          </div>
+                        );
+                      })}
+                      {effectiveLocations!.length > 3 && <div>{t("common.moreLocations", { count: effectiveLocations!.length - 3 })}</div>}
+                    </div>
+                  ) : null}
+                  {outputFallbackText && outputFallbackText !== errorText ? (
+                    classifyTextSectionKind(normalizedKind) === "markdown" ? (
+                      <div style={{ marginTop: "10px" }}>
+                        <MarkdownViewer content={outputFallbackText} root={rootId || undefined} />
+                      </div>
+                    ) : (
+                      <CodeTextBlock text={outputFallbackText} />
+                    )
+                  ) : null}
+                </>
+              )}
+              {!errorText &&
+              !inputDisplay &&
+              !hasStructuredDetails &&
+              !hasLocations &&
+              (!outputFallbackText || outputFallbackText === errorText) ? (
+                <div style={{ marginTop: "10px", fontSize: "12px", color: "var(--text-secondary)" }}>
+                  {t("tool.noDetails")}
+                </div>
+              ) : null}
+            </>
+          )}
         </div>
       )}
 
@@ -905,19 +1257,8 @@ function CollabToolDetails({ meta, rootId }: { meta?: Record<string, unknown>; r
   );
 }
 
-function prefixDiffLines(text: string, prefix: "+" | "-"): string[] {
-  return text.split("\n").map((line) => `${prefix}${line}`);
-}
-
 function renderStructuredDiff(path: string, oldText?: string, newText?: string): string {
-  const lines: string[] = [`--- a/${path}`, `+++ b/${path}`];
-  if (typeof oldText === "string" && oldText !== "") {
-    lines.push(...prefixDiffLines(oldText, "-"));
-  }
-  if (typeof newText === "string" && newText !== "") {
-    lines.push(...prefixDiffLines(newText, "+"));
-  }
-  return `~~~diff\n${lines.join("\n")}\n~~~`;
+  return formatStructuredDiffMarkdown(path, oldText, newText);
 }
 
 function renderAddedText(path: string, text: string): string {
@@ -948,27 +1289,25 @@ function extractDiffPath(text: string, fallbackPath = "(unknown)"): string {
   return fallbackPath;
 }
 
-function normalizeDisplayPath(path: string, rootPath?: string): string {
-  const normalizedPath = (path || "").replace(/\\/g, "/").trim();
-  const normalizedRoot = (rootPath || "").replace(/\\/g, "/").replace(/\/+$/g, "").trim();
-  if (!normalizedPath || !normalizedRoot) {
-    return path;
-  }
-  if (normalizedPath === normalizedRoot) {
-    return ".";
-  }
-  if (normalizedPath.startsWith(`${normalizedRoot}/`)) {
-    return normalizedPath.slice(normalizedRoot.length + 1);
-  }
-  return path;
-}
-
-function buildDetailSections(content?: ToolCallContentItem[], locations?: ToolCallLocation[], rootPath?: string): DetailSection[] {
+function buildDetailSections(
+  content?: ToolCallContentItem[],
+  locations?: ToolCallLocation[],
+  rootPath?: string,
+  toolKind?: string,
+): DetailSection[] {
   if (!content || content.length === 0) return [];
   const sections: DetailSection[] = [];
+  const textKind = classifyTextSectionKind(toolKind);
   let locationIndex = 0;
   for (const item of content) {
     if (item.type === "diff") {
+      const hasDiffBody =
+        (typeof item.oldText === "string" && item.oldText.length > 0) ||
+        (typeof item.newText === "string" && item.newText.length > 0);
+      if (!hasDiffBody) {
+        locationIndex += 1;
+        continue;
+      }
       const path = normalizeDisplayPath(item.path || locations?.[locationIndex]?.path || "(unknown)", rootPath);
       sections.push({ type: "diff", path, markdown: renderStructuredDiff(path, item.oldText, item.newText) });
       locationIndex += 1;
@@ -994,8 +1333,10 @@ function buildDetailSections(content?: ToolCallContentItem[], locations?: ToolCa
           markdown: `~~~diff\n${item.text.trim()}\n~~~`,
         });
         locationIndex += 1;
+      } else if (textKind === "markdown") {
+        sections.push({ type: "markdown", markdown: item.text });
       } else {
-        sections.push({ type: "text", markdown: item.text });
+        sections.push({ type: "code", text: item.text });
       }
     }
   }

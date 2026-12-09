@@ -746,6 +746,30 @@ func (s *Service) installPackage(pkgDir string) error {
 	return nil
 }
 
+// Restart relaunches the current MindFS binary with the same arguments without
+// replacing any installed files.
+func (s *Service) Restart() error {
+	if s == nil {
+		return errors.New("restart service not configured")
+	}
+	st := s.GetStatus()
+	if st.Status == "downloading" || st.Status == "installing" || st.Status == "restarting" {
+		return errors.New("update in progress")
+	}
+	exe := strings.TrimSpace(s.executable)
+	if exe == "" {
+		return errors.New("current executable path unavailable")
+	}
+	log.Printf("[update] manual_restart.begin exe=%s args=%q", exe, s.args)
+	if err := startReplacementProcess(os.Getpid(), exe, s.args, os.Stdout, os.Stderr, "", "", "", "", ""); err != nil {
+		return err
+	}
+	go func() {
+		time.Sleep(500 * time.Millisecond)
+		os.Exit(0)
+	}()
+	return nil
+}
 func (s *Service) restartInstalledBinary(pkgDir string) error {
 	exe := s.executable
 	if strings.TrimSpace(exe) == "" {

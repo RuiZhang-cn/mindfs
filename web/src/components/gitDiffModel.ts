@@ -1,4 +1,92 @@
-import { diffArrays, diffWordsWithSpace } from "diff";
+import { diffArrays, diffWordsWithSpace, structuredPatch } from "diff";
+
+const MAX_ALIGNMENT_CELLS = 40_000;
+const MAX_INLINE_DIFF_CHARS = 4_000;
+const MAX_SINGLE_SIDE_DIFF_LINES = 2_000;
+const MAX_FALLBACK_DIFF_SIDE_LINES = 200;
+
+function normalizeNewlines(text: string): string {
+  return text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+}
+
+function wrapDiffFence(body: string): string {
+  let maxTildeRun = 2;
+  const matches = body.match(/~{3,}/g);
+  if (matches) {
+    for (const run of matches) {
+      if (run.length > maxTildeRun) {
+        maxTildeRun = run.length;
+      }
+    }
+  }
+  const fence = "~".repeat(maxTildeRun + 1);
+  return `${fence}diff\n${body}\n${fence}`;
+}
+
+function appendCappedPrefixedLines(
+  target: string[],
+  text: string,
+  prefix: "+" | "-",
+  maxLines: number,
+): void {
+  const lines = text.split("\n");
+  const limit = Math.min(lines.length, maxLines);
+  for (let i = 0; i < limit; i += 1) {
+    target.push(`${prefix}${lines[i]}`);
+  }
+  if (lines.length > maxLines) {
+    target.push(` ... (omitted ${lines.length - maxLines} lines)`);
+  }
+}
+
+export function formatStructuredDiffMarkdown(
+  path: string,
+  oldText?: string,
+  newText?: string,
+): string {
+  const lines: string[] = [`--- a/${path}`, `+++ b/${path}`];
+  const hasOld = typeof oldText === "string" && oldText.length > 0;
+  const hasNew = typeof newText === "string" && newText.length > 0;
+
+  if (hasOld && hasNew) {
+    const oldNorm = normalizeNewlines(oldText);
+    const newNorm = normalizeNewlines(newText);
+    if (oldNorm === newNorm) {
+      return wrapDiffFence(lines.join("\n"));
+    }
+    const patch = structuredPatch(
+      `a/${path}`,
+      `b/${path}`,
+      oldNorm,
+      newNorm,
+      "",
+      "",
+      { context: 3, maxEditLength: 4000, timeout: 300 },
+    );
+    if (patch) {
+      for (const hunk of patch.hunks) {
+        lines.push(`@@ -${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines} @@`);
+        for (const line of hunk.lines) {
+          if (line !== "\\ No newline at end of file") {
+            lines.push(line);
+          }
+        }
+      }
+      return wrapDiffFence(lines.join("\n"));
+    }
+    appendCappedPrefixedLines(lines, oldNorm, "-", MAX_FALLBACK_DIFF_SIDE_LINES);
+    appendCappedPrefixedLines(lines, newNorm, "+", MAX_FALLBACK_DIFF_SIDE_LINES);
+    return wrapDiffFence(lines.join("\n"));
+  }
+
+  if (hasOld) {
+    appendCappedPrefixedLines(lines, normalizeNewlines(oldText), "-", MAX_SINGLE_SIDE_DIFF_LINES);
+  }
+  if (hasNew) {
+    appendCappedPrefixedLines(lines, normalizeNewlines(newText), "+", MAX_SINGLE_SIDE_DIFF_LINES);
+  }
+  return wrapDiffFence(lines.join("\n"));
+}
 
 export type DiffLine = {
   kind: "hunk" | "add" | "del" | "ctx";
@@ -117,6 +205,12 @@ export function buildSideBySideRows(lines: DiffLine[]): SideBySideDiffRow[] {
 }
 
 export function getInlineDiffSegments(oldText: string, newText: string): InlineDiffSegment[] {
+  if (oldText.length + newText.length > MAX_INLINE_DIFF_CHARS) {
+    const fallback: InlineDiffSegment[] = [];
+    if (oldText) fallback.push({ kind: "del", text: oldText });
+    if (newText) fallback.push({ kind: "add", text: newText });
+    return fallback;
+  }
   const segments: InlineDiffSegment[] = diffArrays(tokenizeInline(oldText), tokenizeInline(newText)).map((part) => {
     const kind: InlineDiffSegment["kind"] = part.added ? "add" : part.removed ? "del" : "ctx";
     return {
@@ -269,6 +363,9 @@ function buildPairedChangeRow(left: DiffLine, right: DiffLine): SideBySideDiffRo
 }
 
 function findSimilarLinePairs(deleted: DiffLine[], added: DiffLine[]): Array<[number, number]> {
+  if (deleted.length * added.length > MAX_ALIGNMENT_CELLS) {
+    return [];
+  }
   const score = deleted.map((left) => added.map((right) => lineSimilarity(left.text, right.text)));
   const dp = Array.from({ length: deleted.length + 1 }, () => Array<number>(added.length + 1).fill(0));
 

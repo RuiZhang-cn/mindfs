@@ -23,6 +23,7 @@ type Pool struct {
 	mu              sync.Mutex
 	sessions        map[string]*sessionEntry
 	runtimeEnv      map[string]map[string]string
+	globalEnv       map[string]string
 	closed          bool
 	acp             *acp.Runtime
 	claude          *claude.Runtime
@@ -48,17 +49,30 @@ type sessionEntry struct {
 // NewPool creates a new agent pool.
 func NewPool(cfg Config) *Pool {
 	processCtx, cancel := context.WithCancel(context.Background())
-	return &Pool{
+	p := &Pool{
 		cfg:          cfg,
 		processCtx:   processCtx,
 		cancel:       cancel,
 		sessions:     make(map[string]*sessionEntry),
 		runtimeEnv:   make(map[string]map[string]string),
+		globalEnv:    make(map[string]string),
 		acp:          acp.NewRuntime(processCtx),
 		claude:       claude.NewRuntime(),
 		codex:        codex.NewRuntime(),
 		runtimeLocks: make(map[runtimeGroup]*sync.Mutex),
 	}
+	return p
+}
+
+// SetGlobalRuntimeEnv registers baseline environment variables injected into
+// every opened agent session unless overridden by the agent's own Env map.
+func (p *Pool) SetGlobalRuntimeEnv(env map[string]string) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.globalEnv = cloneEnv(env)
 }
 
 // SupportsDeveloperInstructions reports whether the configured transport can
@@ -117,6 +131,7 @@ retryExisting:
 	if protocol == "" {
 		protocol = DefaultProtocol(in.AgentName)
 	}
+	def.Env = p.mergeGlobalAndAgentEnvLocked(def.Env)
 	p.mu.Unlock()
 	unlockRuntime := p.lockRuntimeGroups([]runtimeGroup{{agentName: in.AgentName, protocol: protocol}})
 	defer unlockRuntime()
@@ -472,6 +487,20 @@ func cloneEnv(env map[string]string) map[string]string {
 	}
 	out := make(map[string]string, len(env))
 	for key, value := range env {
+		out[key] = value
+	}
+	return out
+}
+
+func (p *Pool) mergeGlobalAndAgentEnvLocked(agentEnv map[string]string) map[string]string {
+	if len(p.globalEnv) == 0 {
+		return cloneEnv(agentEnv)
+	}
+	out := make(map[string]string, len(p.globalEnv)+len(agentEnv))
+	for key, value := range p.globalEnv {
+		out[key] = value
+	}
+	for key, value := range agentEnv {
 		out[key] = value
 	}
 	return out

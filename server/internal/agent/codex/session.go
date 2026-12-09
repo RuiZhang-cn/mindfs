@@ -213,6 +213,7 @@ type session struct {
 	mu            sync.RWMutex
 	onUpdate      func(types.Event)
 	turn          types.TurnCanceler
+	activeTurnID  string
 	contextWindow types.ContextWindow
 	planTextByID  map[string]string
 
@@ -231,6 +232,8 @@ func (s *session) SendMessage(ctx context.Context, content string) error {
 	if s == nil || s.thread == nil {
 		return errors.New("codex session not initialized")
 	}
+	s.setActiveTurnID("")
+	defer s.setActiveTurnID("")
 	turnCtx, turnID := s.turn.Begin(ctx)
 	defer s.turn.End(turnID)
 	log.Printf("[agent/codex] input session=%s content=%q", s.sessionKey, preview(content))
@@ -324,6 +327,9 @@ func (s *session) handleStreamedEvents(events <-chan codexsdk.ThreadEvent) error
 			s.setThreadID(e.ThreadID)
 			continue
 		case *codexsdk.TurnDiffUpdatedEvent:
+			if strings.TrimSpace(e.TurnId) != "" {
+				s.setActiveTurnID(e.TurnId)
+			}
 			continue
 		case *codexsdk.ItemStartedEvent:
 			s.logRawToolItem(e.Item)
@@ -376,6 +382,7 @@ func (s *session) handleStreamedEvents(events <-chan codexsdk.ThreadEvent) error
 			}
 			logUnhandledEvent(s.sessionKey, "item.completed", raw)
 		case *codexsdk.TurnCompletedEvent:
+			s.setActiveTurnID("")
 			s.updateThreadIDFromThread()
 			log.Printf("[agent/codex] output.done session=%s", s.sessionKey)
 			contextWindow, _ := s.ContextWindow(context.Background())
@@ -386,6 +393,7 @@ func (s *session) handleStreamedEvents(events <-chan codexsdk.ThreadEvent) error
 				Data:      types.MessageDone{ContextWindow: contextWindow, TokenUsage: tokenUsage},
 			})
 		case *codexsdk.TurnFailedEvent:
+			s.setActiveTurnID("")
 			log.Printf("[agent/codex] send.error session=%s err=%s", s.sessionKey, e.Error.Message)
 			return errors.New("codex turn failed: " + e.Error.Message)
 		case *codexsdk.ThreadErrorEvent:
@@ -875,6 +883,110 @@ func (s *session) CancelCurrentTurn() error {
 	s.cancelPendingQuestions(errors.New("turn canceled"))
 	s.turn.Cancel()
 	return nil
+}
+
+func (s *session) setActiveTurnID(turnID string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.activeTurnID = strings.TrimSpace(turnID)
+	s.mu.Unlock()
+}
+
+func (s *session) getActiveTurnID() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.activeTurnID
+}
+
+func parseActiveTurnIDFromThreadRead(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var payload struct {
+		Thread struct {
+			Turns []struct {
+				ID     string `json:"id"`
+				Status string `json:"status"`
+			} `json:"turns"`
+		} `json:"thread"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return ""
+	}
+	for i := len(payload.Thread.Turns) - 1; i >= 0; i-- {
+		turn := payload.Thread.Turns[i]
+		if strings.TrimSpace(turn.ID) != "" && strings.EqualFold(strings.TrimSpace(turn.Status), "inProgress") {
+			return strings.TrimSpace(turn.ID)
+		}
+	}
+	return ""
+}
+
+func (s *session) resolveActiveTurnID(ctx context.Context, threadID string) string {
+	if cached := s.getActiveTurnID(); cached != "" {
+		return cached
+	}
+	if s == nil || s.client == nil || strings.TrimSpace(threadID) == "" {
+		return ""
+	}
+	raw, err := s.client.AppServerRPC(ctx, "thread/read", map[string]any{
+		"threadId":     threadID,
+		"includeTurns": true,
+	})
+	if err != nil {
+		log.Printf("[agent/codex] steer.thread_read.error session=%s thread=%s err=%v", s.sessionKey, threadID, err)
+		return ""
+	}
+	turnID := parseActiveTurnIDFromThreadRead(raw)
+	if turnID != "" {
+		s.setActiveTurnID(turnID)
+	}
+	return turnID
+}
+
+// SteerMessage appends user input into the currently active Codex turn via
+// app-server `turn/steer`. Returns false without error when no active turn can
+// be steered so the caller leaves the message queued for end-of-turn delivery.
+func (s *session) SteerMessage(ctx context.Context, content string) (bool, error) {
+	if s == nil || s.client == nil || strings.TrimSpace(content) == "" {
+		return false, nil
+	}
+	threadID := strings.TrimSpace(s.SessionID())
+	if threadID == "" {
+		s.updateThreadIDFromThread()
+		threadID = strings.TrimSpace(s.SessionID())
+	}
+	if threadID == "" {
+		return false, nil
+	}
+	steerCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	turnID := s.resolveActiveTurnID(steerCtx, threadID)
+	if turnID == "" {
+		return false, nil
+	}
+	_, err := s.client.AppServerRPC(steerCtx, "turn/steer", map[string]any{
+		"threadId":       threadID,
+		"expectedTurnId": turnID,
+		"input": []map[string]any{
+			{
+				"type":          "text",
+				"text":          content,
+				"text_elements": []any{},
+			},
+		},
+	})
+	if err != nil {
+		s.setActiveTurnID("")
+		log.Printf("[agent/codex] steer.turn_steer.error session=%s thread=%s turn=%s err=%v", s.sessionKey, threadID, turnID, err)
+		return false, nil
+	}
+	return true, nil
 }
 
 func (s *session) SessionID() string {

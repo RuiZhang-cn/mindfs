@@ -792,26 +792,20 @@ func (s *Service) schedule(ctx context.Context, rootID string) error {
 	}
 }
 
+// hasSlot applies the template's max_concurrency per group (or per template for
+// ungrouped tasks). Worktree and shared-workspace tasks use separate pools; shared
+// tasks run in one working copy, so keeping their edits disjoint is up to the plan.
 func (s *Service) hasSlot(candidate Task, tmpl TaskTemplate, tasks []Task) bool {
 	limit := tmpl.MaxConcurrency
 	if limit <= 0 {
 		limit = 1
 	}
-	if !candidate.CreateWorktree {
-		limit = 1
-	}
 	used := 0
 	for _, task := range tasks {
-		if task.ID == candidate.ID || !task.SchedulerAdmitted || isTerminalStatus(task.Status) {
+		if task.ID == candidate.ID || !task.SchedulerAdmitted || isTerminalStatus(task.Status) || task.CreateWorktree != candidate.CreateWorktree {
 			continue
 		}
-		if !candidate.CreateWorktree {
-			if !task.CreateWorktree {
-				used++
-			}
-			continue
-		}
-		if task.CreateWorktree && ((candidate.GroupID != "" && task.GroupID == candidate.GroupID) || (candidate.GroupID == "" && task.GroupID == "" && task.TaskTemplateID == candidate.TaskTemplateID)) {
+		if (candidate.GroupID != "" && task.GroupID == candidate.GroupID) || (candidate.GroupID == "" && task.GroupID == "" && task.TaskTemplateID == candidate.TaskTemplateID) {
 			used++
 		}
 	}
@@ -987,6 +981,7 @@ func (s *Service) runAgentStage(ctx context.Context, store *TaskStore, task Task
 	sessionKey, err := s.Runner.EnsureAgentSession(ctx, AgentStageExecution{
 		RootID:          task.RootID,
 		RuntimeRootPath: runtimeRootPath,
+		TaskInput:       resolveExecutionTaskInput(values, run),
 		Task:            task,
 		Stage:           stage,
 		Run:             run,
@@ -1021,6 +1016,7 @@ func (s *Service) runAgentStage(ctx context.Context, store *TaskStore, task Task
 	runErr := s.Runner.RunAgentStage(ctx, AgentStageExecution{
 		RootID:          task.RootID,
 		RuntimeRootPath: runtimeRootPath,
+		TaskInput:       resolveExecutionTaskInput(values, run),
 		Task:            task,
 		Stage:           stage,
 		Run:             run,
@@ -1097,6 +1093,65 @@ func (s *Service) promptValues(ctx context.Context, store *TaskStore, task Task,
 		"task_initial_input": initialInput,
 		"task_number":        strconv.Itoa(task.TaskNumber),
 	}
+}
+
+func resolveExecutionTaskInput(values map[string]string, run StageRun) string {
+	for _, candidate := range []string{values["task_initial_input"], values["previous_input"], run.Input} {
+		if trimmed := strings.TrimSpace(candidate); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+const legacyTaskSessionBackfillMigration = "backfill_task_sessions_v1"
+
+// BackfillLegacyTaskSessions runs a one-time backfill across persisted tasks
+// when a root already has a task database on disk, without creating new stores.
+func (s *Service) BackfillLegacyTaskSessions(ctx context.Context, rootID string, apply func(LegacyTaskSessionRecord) error) error {
+	if s == nil || apply == nil {
+		return nil
+	}
+	rootID = strings.TrimSpace(rootID)
+	if rootID == "" || s.Roots == nil {
+		return nil
+	}
+	root, err := s.Roots.GetRoot(rootID)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	alreadyOpen := s.stores != nil && s.stores[rootID] != nil
+	s.mu.Unlock()
+	if !alreadyOpen && !taskDBExists(root) {
+		return nil
+	}
+	store, err := s.taskStore(rootID)
+	if err != nil {
+		return err
+	}
+
+	s.opMu.Lock()
+	applied, err := store.hasMigration(ctx, legacyTaskSessionBackfillMigration)
+	if err != nil || applied {
+		s.opMu.Unlock()
+		return err
+	}
+	records, err := store.listLegacyTaskSessionRecords(ctx)
+	s.opMu.Unlock()
+	if err != nil {
+		return err
+	}
+
+	for _, rec := range records {
+		if err := apply(rec); err != nil {
+			return err
+		}
+	}
+
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	return store.markMigrationApplied(ctx, legacyTaskSessionBackfillMigration)
 }
 
 func (s *Service) waitForUser(ctx context.Context, store *TaskStore, task Task, run StageRun, reason string) error {

@@ -641,3 +641,43 @@ func TestSessionTitleAcknowledgesActualNativeTitle(t *testing.T) {
 		t.Fatalf("full MindFS name changed: %#v %v", meta, err)
 	}
 }
+
+func TestSuggestSessionNameMatchesExpectedName(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	root := rootfs.NewRootInfo("expected-title", "expected-title", t.TempDir())
+	manager := session.NewManager(root)
+	t.Cleanup(func() {
+		if err := manager.Shutdown(); err != nil {
+			t.Errorf("close naming manager: %v", err)
+		}
+	})
+	rawInput := "目标：请全面重构并优化任务组子会话挂载与历史清理脚本逻辑\n范围：仅改 MindFS 后端"
+	expected := "请全面重构并优化任务组子会话挂载与历史清理脚本逻辑"
+	created, err := manager.Create(ctx, session.CreateInput{Type: session.TypeChat, Agent: "omp", Name: expected})
+	if err != nil {
+		t.Fatal(err)
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ready, release := filepath.Join(t.TempDir(), "ready"), filepath.Join(t.TempDir(), "release")
+	if err := os.WriteFile(release, []byte("release"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	pool := agent.NewPool(agent.Config{Agents: []agent.Definition{{Name: "title-expected-fixture", Protocol: agent.ProtocolACP, Command: executable, Args: []string{"-test.run=^TestDelayedTitleNamingProtocolFixture$"}, Env: map[string]string{"MINDFS_DELAYED_TITLE_READY": ready, "MINDFS_DELAYED_TITLE_RELEASE": release}}}})
+	t.Cleanup(pool.CloseAll)
+	service := &Service{Registry: &titleTestRegistry{commandTestRegistry: &commandTestRegistry{root: root, manager: manager}, pool: pool}}
+
+	renamed, err := service.SuggestSessionName(ctx, SuggestSessionNameInput{
+		RootID:       root.ID,
+		SessionKey:   created.Key,
+		Agent:        "title-expected-fixture",
+		FirstMessage: rawInput,
+		ExpectedName: expected,
+	})
+	if err != nil || renamed == nil || renamed.Name != "Generated too late" {
+		t.Fatalf("SuggestSessionName with ExpectedName = %#v, %v", renamed, err)
+	}
+}

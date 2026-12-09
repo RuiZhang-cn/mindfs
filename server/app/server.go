@@ -20,6 +20,7 @@ import (
 	"mindfs/server/internal/githubimport"
 	"mindfs/server/internal/gitview"
 	"mindfs/server/internal/kanban"
+	"mindfs/server/internal/llmstat"
 	"mindfs/server/internal/notifyscript"
 	"mindfs/server/internal/preferences"
 	"mindfs/server/internal/relay"
@@ -36,6 +37,7 @@ const hostedAgentsRefreshInterval = 10 * time.Minute
 type StartOptions struct {
 	NoRelayer       bool
 	RelayBaseURL    string
+	RelayProxy      string
 	Version         string
 	Args            []string
 	AgentConfigPath string
@@ -149,6 +151,12 @@ func Start(ctx context.Context, addr string, opts StartOptions) error {
 		return err
 	}
 	services.GitHub = githubImportSvc
+	if usageStore, usageErr := llmstat.OpenDefault(); usageErr != nil {
+		log.Printf("[llmstat] init.error err=%v", usageErr)
+	} else {
+		services.LLMUsage = usageStore
+		usageStore.Start(ctx, 2*time.Minute)
+	}
 	httpHandler := &api.HTTPHandler{
 		AppContext: services,
 		StaticDir:  resolveStaticDir(),
@@ -178,9 +186,23 @@ func Start(ctx context.Context, addr string, opts StartOptions) error {
 		return err
 	}
 	httpHandler.LocalCLIToken = localCLIToken
+	if steerURL := buildLocalSteerURL(listener.Addr().String(), opts.UseTLS); steerURL != "" {
+		tlsFlag := "0"
+		if opts.UseTLS {
+			tlsFlag = "1"
+		}
+		agentPool.SetGlobalRuntimeEnv(map[string]string{
+			"MINDFS_STEER_URL":   steerURL,
+			"MINDFS_STEER_TOKEN": localCLIToken,
+			"MINDFS_STEER_TLS":   tlsFlag,
+		})
+	}
 
 	relayMgr, err := relay.NewManager(addr, opts.NoRelayer, relayBaseURL, opts.UseTLS)
 	if err != nil {
+		return err
+	}
+	if err := relayMgr.SetProxy(opts.RelayProxy); err != nil {
 		return err
 	}
 	services.Relay = relayMgr
@@ -198,7 +220,12 @@ func Start(ctx context.Context, addr string, opts StartOptions) error {
 		<-ctx.Done()
 		agentProber.Stop()
 		agentPool.CloseAll()
+		// Stop accepting work before closing the usage store so an in-flight
+		// handler cannot observe "database is closed".
 		server.Shutdown(context.Background())
+		if services.LLMUsage != nil {
+			_ = services.LLMUsage.Close()
+		}
 	}()
 
 	if services.E2EE != nil {
@@ -435,4 +462,20 @@ func RemoveManagedDirFromRegistry(path string) error {
 // under os.UserConfigDir/mindfs/ and reused across restarts.
 func EnsureTLSCert(certFlag, keyFlag string) (string, string, error) {
 	return tlsutil.EnsureCert(certFlag, keyFlag)
+}
+
+func buildLocalSteerURL(listenAddr string, useTLS bool) string {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(listenAddr))
+	if err != nil || strings.TrimSpace(port) == "" {
+		return ""
+	}
+	host = strings.TrimSpace(host)
+	if host == "" || host == "0.0.0.0" || host == "::" || host == "*" {
+		host = "127.0.0.1"
+	}
+	scheme := "http"
+	if useTLS {
+		scheme = "https"
+	}
+	return fmt.Sprintf("%s://%s/api/sessions/steer/claim", scheme, net.JoinHostPort(host, port))
 }

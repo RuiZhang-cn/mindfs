@@ -1,4 +1,4 @@
-import React, { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
+import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { LexicalComposer } from "@lexical/react/LexicalComposer";
 import { PlainTextPlugin } from "@lexical/react/LexicalPlainTextPlugin";
 import { ContentEditable } from "@lexical/react/LexicalContentEditable";
@@ -25,7 +25,7 @@ import {
   Spread,
   TextNode,
 } from "lexical";
-import { hasTransferFiles } from "../../services/pasteFiles";
+import { hasTransferFiles, isPasteKeyboardShortcut } from "../../services/pasteFiles";
 
 type TokenType = "file" | "skill";
 type CandidateType = TokenType | "slash_command" | "prompt" | "command";
@@ -58,6 +58,7 @@ type TokenEditorProps = {
   onPointerDown?: () => void;
   onKeyDown?: (event: React.KeyboardEvent<HTMLDivElement>) => void;
   onPaste?: (event: React.ClipboardEvent<HTMLDivElement>) => void;
+  onEmptyPasteShortcut?: () => void;
   onEnter?: (event: KeyboardEvent | null) => boolean;
   enterKeyHint?: React.HTMLAttributes<HTMLElement>["enterKeyHint"];
   onCompositionStart?: () => void;
@@ -466,11 +467,13 @@ function EditorBridge({
   onReady,
   onEnter,
   onDeleteToken,
+  onPasteActivity,
 }: {
   onChange: TokenEditorProps["onChange"];
   onReady: (api: { editor: LexicalEditor; root: HTMLDivElement | null }) => void;
   onEnter?: (event: KeyboardEvent | null) => boolean;
   onDeleteToken: (forward: boolean) => boolean;
+  onPasteActivity: () => void;
 }) {
   const [editor] = useLexicalComposerContext();
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -551,9 +554,13 @@ function EditorBridge({
         insert(clipboardText || inputText);
       });
     };
-    const handlePaste = (event: ClipboardEvent) => insertFromNativePaste(event);
+    const handlePaste = (event: ClipboardEvent) => {
+      onPasteActivity();
+      insertFromNativePaste(event);
+    };
     const handleBeforeInput = (event: InputEvent) => {
       if (isKeyboardPasteInput(event)) {
+        onPasteActivity();
         insertFromNativePaste(event);
       }
     };
@@ -563,7 +570,7 @@ function EditorBridge({
       rootElement.removeEventListener("paste", handlePaste, { capture: true });
       rootElement.removeEventListener("beforeinput", handleBeforeInput, { capture: true });
     };
-  }, [editor, rootElement]);
+  }, [editor, onPasteActivity, rootElement]);
 
   useEffect(() => {
     return editor.registerUpdateListener(({ editorState }) => {
@@ -639,6 +646,7 @@ const TokenEditor = forwardRef<TokenEditorHandle, TokenEditorProps>(function Tok
     onPointerDown,
     onKeyDown,
     onPaste,
+    onEmptyPasteShortcut,
     onEnter,
     enterKeyHint,
     onCompositionStart,
@@ -648,9 +656,26 @@ const TokenEditor = forwardRef<TokenEditorHandle, TokenEditorProps>(function Tok
 ) {
   const editorRef = useRef<LexicalEditor | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const lastPasteActivityAtRef = useRef(0);
+  const pasteShortcutTimerRef = useRef<number | null>(null);
   const [isEmpty, setIsEmpty] = useState(true);
   const [isFocused, setIsFocused] = useState(false);
   const isSingleLine = bottomInset <= 12;
+
+  const markPasteActivity = useCallback(() => {
+    lastPasteActivityAtRef.current = performance.now();
+    if (pasteShortcutTimerRef.current !== null) {
+      window.clearTimeout(pasteShortcutTimerRef.current);
+      pasteShortcutTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => {
+    if (pasteShortcutTimerRef.current !== null) {
+      window.clearTimeout(pasteShortcutTimerRef.current);
+      pasteShortcutTimerRef.current = null;
+    }
+  }, []);
 
   const initialConfig = useMemo(
     () => ({
@@ -865,8 +890,31 @@ const TokenEditor = forwardRef<TokenEditorHandle, TokenEditorProps>(function Tok
                 setIsFocused(false);
                 onFocusChange?.(false);
               }}
-              onKeyDown={onKeyDown}
-              onPasteCapture={onPaste}
+              onKeyDown={(event) => {
+                onKeyDown?.(event);
+                if (
+                  event.defaultPrevented
+                  || disabled
+                  || !onEmptyPasteShortcut
+                  || !isPasteKeyboardShortcut(event.nativeEvent)
+                ) {
+                  return;
+                }
+                const keyDownAt = performance.now();
+                if (pasteShortcutTimerRef.current !== null) {
+                  window.clearTimeout(pasteShortcutTimerRef.current);
+                }
+                pasteShortcutTimerRef.current = window.setTimeout(() => {
+                  pasteShortcutTimerRef.current = null;
+                  if (lastPasteActivityAtRef.current < keyDownAt) {
+                    onEmptyPasteShortcut();
+                  }
+                }, 40);
+              }}
+              onPasteCapture={(event) => {
+                markPasteActivity();
+                onPaste?.(event);
+              }}
               enterKeyHint={enterKeyHint}
               onCompositionStart={onCompositionStart}
               onCompositionEnd={onCompositionEnd}
@@ -928,6 +976,7 @@ const TokenEditor = forwardRef<TokenEditorHandle, TokenEditorProps>(function Tok
           }}
           onEnter={onEnter}
           onDeleteToken={handleDeleteToken}
+          onPasteActivity={markPasteActivity}
         />
       </LexicalComposer>
     </div>

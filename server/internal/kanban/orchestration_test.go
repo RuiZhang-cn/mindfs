@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"mindfs/server/internal/fs"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -386,5 +389,156 @@ func TestManagedChildUsesMultipleTemplateStages(t *testing.T) {
 	current, _ := store.GetTask(ctx, c.Task.ID)
 	if calls != 2 || current.CurrentStageIndex != 2 || current.Status != StatusSuccess {
 		t.Fatalf("template stages not honored: calls=%d task=%+v", calls, current)
+	}
+}
+
+type captureExecutionRunner struct {
+	fakeRunner
+	mu      sync.Mutex
+	ensured []AgentStageExecution
+	runs    []AgentStageExecution
+	onRun   func(AgentStageExecution) error
+}
+
+func (r *captureExecutionRunner) EnsureAgentSession(ctx context.Context, exec AgentStageExecution) (string, error) {
+	r.mu.Lock()
+	r.ensured = append(r.ensured, exec)
+	r.mu.Unlock()
+	if exec.Task.MainSessionKey != "" {
+		return exec.Task.MainSessionKey, nil
+	}
+	return r.fakeRunner.EnsureAgentSession(ctx, exec)
+}
+
+func (r *captureExecutionRunner) RunAgentStage(ctx context.Context, exec AgentStageExecution) error {
+	r.mu.Lock()
+	r.runs = append(r.runs, exec)
+	onRun := r.onRun
+	r.mu.Unlock()
+	if onRun != nil {
+		return onRun(exec)
+	}
+	return nil
+}
+
+func TestExecutionPassesParentSessionKeyAndTaskInput(t *testing.T) {
+	ctx := context.Background()
+	s, store, p := orchestrationFixture(t)
+	grouped, err := s.CreateTask(ctx, CreateTaskInput{
+		RootID:         p.Task.RootID,
+		GroupID:        p.Task.GroupID,
+		TaskTemplateID: p.Task.TaskTemplateID,
+		Input:          "目标：实现会话挂载与真实任务命名",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	approve(t, s, p)
+	runner := &captureExecutionRunner{}
+	runner.onRun = func(exec AgentStageExecution) error {
+		_, err := s.ManagedAction(ctx, p.Task.RootID, grouped.Task.ID, "from-task", ManagedInput{Completed: true, Message: "done"})
+		return err
+	}
+	s.Runner = runner
+	grouped.Task, _ = store.GetTask(ctx, grouped.Task.ID)
+	grouped.Task.Status = StatusRunning
+	grouped.Task.SchedulerAdmitted = true
+	if err := store.UpdateTask(ctx, grouped.Task); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.executeTask(ctx, p.Task.RootID, grouped.Task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if len(runner.ensured) != 1 || runner.ensured[0].ParentSessionKey != "parent-chat" || runner.ensured[0].TaskInput != "目标：实现会话挂载与真实任务命名" {
+		t.Fatalf("grouped EnsureAgentSession = %+v", runner.ensured)
+	}
+	if len(runner.runs) != 1 || runner.runs[0].ParentSessionKey != "parent-chat" || runner.runs[0].TaskInput != "目标：实现会话挂载与真实任务命名" {
+		t.Fatalf("grouped RunAgentStage = %+v", runner.runs)
+	}
+
+	standalone, err := s.CreateTask(ctx, CreateTaskInput{
+		RootID:         p.Task.RootID,
+		TaskTemplateID: p.Task.TaskTemplateID,
+		Input:          "独立任务真实输入",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Keep Runner nil during Next so it does not launch a competing async RunTask.
+	s.Runner = nil
+	standalone, err = s.Next(ctx, MoveInput{RootID: p.Task.RootID, TaskID: standalone.Task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	standalone.Task, _ = store.GetTask(ctx, standalone.Task.ID)
+	standalone.Task.Status = StatusRunning
+	standalone.Task.SchedulerAdmitted = true
+	if err := store.UpdateTask(ctx, standalone.Task); err != nil {
+		t.Fatal(err)
+	}
+	runner.ensured = nil
+	runner.runs = nil
+	runner.onRun = nil
+	s.Runner = runner
+	if err := s.executeTask(ctx, p.Task.RootID, standalone.Task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if len(runner.ensured) != 1 || runner.ensured[0].ParentSessionKey != "" || runner.ensured[0].TaskInput != "独立任务真实输入" {
+		t.Fatalf("standalone EnsureAgentSession = %+v", runner.ensured)
+	}
+	if len(runner.runs) != 1 || runner.runs[0].ParentSessionKey != "" || runner.runs[0].TaskInput != "独立任务真实输入" {
+		t.Fatalf("standalone RunAgentStage = %+v", runner.runs)
+	}
+}
+
+func TestBackfillLegacyTaskSessionsIsIdempotentAndSkipsRootsWithoutTaskDB(t *testing.T) {
+	ctx := context.Background()
+	emptyRoot := fs.RootInfo{ID: "empty", RootPath: t.TempDir()}
+	emptySvc := NewService(NewTemplateStoreAt(t.TempDir()), testRoots{emptyRoot})
+	t.Cleanup(emptySvc.Close)
+	called := 0
+	if err := emptySvc.BackfillLegacyTaskSessions(ctx, emptyRoot.ID, func(LegacyTaskSessionRecord) error {
+		called++
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if called != 0 {
+		t.Fatalf("empty root invoked backfill %d times", called)
+	}
+	if _, err := os.Stat(filepath.Join(emptyRoot.MetaDir(), filepath.FromSlash(taskDBMetaPath))); !os.IsNotExist(err) {
+		t.Fatalf("backfill created task-kanban.db for root without tasks: %v", err)
+	}
+
+	s, store, p := orchestrationFixture(t)
+	grouped, err := s.CreateTask(ctx, CreateTaskInput{RootID: p.Task.RootID, GroupID: p.Task.GroupID, TaskTemplateID: p.Task.TaskTemplateID, Input: "子任务具体需求"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	grouped.Task.MainSessionKey = "child-sess-1"
+	if err := store.UpdateTask(ctx, grouped.Task); err != nil {
+		t.Fatal(err)
+	}
+	var got []LegacyTaskSessionRecord
+	if err := s.BackfillLegacyTaskSessions(ctx, p.Task.RootID, func(rec LegacyTaskSessionRecord) error {
+		if rec.TaskID == grouped.Task.ID {
+			got = append(got, rec)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].ParentSessionKey != "parent-chat" || got[0].InitialInput != "子任务具体需求" || len(got[0].SessionKeys) != 1 || got[0].SessionKeys[0] != "child-sess-1" {
+		t.Fatalf("first backfill records = %+v", got)
+	}
+	got = nil
+	if err := s.BackfillLegacyTaskSessions(ctx, p.Task.RootID, func(rec LegacyTaskSessionRecord) error {
+		got = append(got, rec)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("second backfill re-ran unexpectedly: %+v", got)
 	}
 }

@@ -76,6 +76,9 @@ func (h *HTTPHandler) handleSessionUserMessage(w http.ResponseWriter, r *http.Re
 			Content: content, Timestamp: now,
 		},
 	})
+	if queued && h.AppContext != nil {
+		go h.AppContext.TrySteerSessionQueue(input.RootID, key)
+	}
 	respondJSON(w, http.StatusAccepted, map[string]any{
 		"root_id": input.RootID, "session_key": key, "request_id": requestID, "queued": queued,
 	})

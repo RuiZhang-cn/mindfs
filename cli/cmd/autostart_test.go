@@ -92,9 +92,9 @@ func TestReadShellEnvironmentIgnoresRCOutputBeforeMarker(t *testing.T) {
 }
 
 func TestAutoStartArgumentsContainOnlyPersistentServerOptions(t *testing.T) {
-	got := autoStartArguments("127.0.0.1:9000", true, true, false, true, "/cert.pem", "/key.pem", "/agents.json", "/notify")
+	got := autoStartArguments("127.0.0.1:9000", true, true, false, true, "/cert.pem", "/key.pem", "/agents.json", "/notify", "http://127.0.0.1:10808")
 	joined := strings.Join(got, " ")
-	for _, expected := range []string{"--internal-autostart", "--addr 127.0.0.1:9000", "--no-relayer", "--e2ee", "--web-push=false", "--tls", "--cert /cert.pem", "--key /key.pem", "--agent-config /agents.json", "--notify-script /notify"} {
+	for _, expected := range []string{"--internal-autostart", "--addr 127.0.0.1:9000", "--no-relayer", "--e2ee", "--web-push=false", "--tls", "--cert /cert.pem", "--key /key.pem", "--agent-config /agents.json", "--notify-script /notify", "--relay-proxy http://127.0.0.1:10808"} {
 		if !strings.Contains(joined, expected) {
 			t.Errorf("arguments %q do not contain %q", joined, expected)
 		}

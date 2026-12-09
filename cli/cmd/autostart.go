@@ -206,6 +206,7 @@ func readShellEnvironment(shell string, timeout time.Duration) (map[string]strin
 	defer cancel()
 	name, args, nulSeparated := shellEnvironmentCommand(shell)
 	cmd := exec.CommandContext(ctx, name, args...)
+	configureAutoStartShellCommand(cmd)
 	cmd.Env = os.Environ()
 	output, err := cmd.Output()
 	if ctx.Err() != nil {
@@ -310,7 +311,7 @@ func removeAutoStart() error {
 	return nil
 }
 
-func autoStartArguments(addr string, noRelayer, e2ee, webPush, tlsEnabled bool, cert, key, agentConfig, notifyScript string) []string {
+func autoStartArguments(addr string, noRelayer, e2ee, webPush, tlsEnabled bool, cert, key, agentConfig, notifyScript, relayProxy string) []string {
 	args := []string{"--internal-autostart", "--addr", addr}
 	if noRelayer {
 		args = append(args, "--no-relayer")
@@ -332,6 +333,7 @@ func autoStartArguments(addr string, noRelayer, e2ee, webPush, tlsEnabled bool, 
 		{"--key", key},
 		{"--agent-config", agentConfig},
 		{"--notify-script", notifyScript},
+		{"--relay-proxy", relayProxy},
 	} {
 		if value := strings.TrimSpace(item.value); value != "" {
 			args = append(args, item.flag, value)

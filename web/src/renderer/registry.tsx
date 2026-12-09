@@ -1,4 +1,3 @@
-import React from "react";
 import { defineRegistry } from "@json-render/react";
 import { shadcnComponents } from "@json-render/shadcn";
 import { baseCatalog } from "./viewCatalog";

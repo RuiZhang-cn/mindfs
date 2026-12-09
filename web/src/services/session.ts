@@ -93,6 +93,12 @@ export type RelatedWorktree = {
   updated_at?: string;
 };
 
+export type SteeredUserMessage = {
+  id?: string;
+  content: string;
+  timestamp?: string;
+};
+
 export type ExchangeAux = {
   seq: number;
   line: number;
@@ -102,6 +108,7 @@ export type ExchangeAux = {
   todo?: TodoUpdate | null;
   plan?: PlanUpdate | null;
   compact?: CompactNotice | null;
+  steer?: SteeredUserMessage | null;
 };
 
 export type SessionTitleSyncResult = {

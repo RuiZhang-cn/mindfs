@@ -93,6 +93,17 @@
       "command": "agy-acp",
       "protocol": "acp",
       "args": [],
+      "mcpServers": [
+        {
+          "name": "idea-mcp",
+          "type": "stdio",
+          "command": "C:\\Program Files\\JetBrains\\IntelliJ IDEA 2025.3.2\\bin\\idea64.exe",
+          "args": ["stdioMcpServer"],
+          "env": {
+            "IJ_MCP_SERVER_PORT": "64342"
+          }
+        }
+      ],
       "configBackup": {
         "fileSources": [
           "~/.gemini/antigravity-cli/settings.json",

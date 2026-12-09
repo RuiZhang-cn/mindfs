@@ -368,3 +368,82 @@ func TestHandleUnknownPlanAndContextCompactionItems(t *testing.T) {
 		t.Fatalf("compact notice = %#v", updates[1].Data)
 	}
 }
+
+func TestCodexSteerMessageResolvesInProgressTurnAndCallsTurnSteer(t *testing.T) {
+	t.Run("parseActiveTurnIDFromThreadRead picks latest inProgress turn", func(t *testing.T) {
+		raw := json.RawMessage(`{"thread":{"turns":[{"id":"turn-1","status":"completed"},{"id":"turn-2","status":"inProgress"}]}}`)
+		if got := parseActiveTurnIDFromThreadRead(raw); got != "turn-2" {
+			t.Fatalf("got %q, want turn-2", got)
+		}
+		idle := json.RawMessage(`{"thread":{"turns":[{"id":"turn-1","status":"completed"}]}}`)
+		if got := parseActiveTurnIDFromThreadRead(idle); got != "" {
+			t.Fatalf("got %q, want empty for idle thread", got)
+		}
+	})
+
+	t.Run("SteerMessage queries thread/read and sends turn/steer", func(t *testing.T) {
+		var calls []string
+		var steerParams map[string]any
+		exec := &closeSessionRPCExec{call: func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
+			calls = append(calls, method)
+			switch method {
+			case "thread/read":
+				return json.RawMessage(`{"thread":{"turns":[{"id":"turn-live","status":"inProgress"}]}}`), nil
+			case "turn/steer":
+				steerParams = params
+				return json.RawMessage(`{"turnId":"turn-live"}`), nil
+			default:
+				t.Fatalf("unexpected RPC %s", method)
+				return nil, nil
+			}
+		}}
+		client := codexsdk.NewCodexWithExec(exec, codexsdk.CodexOptions{})
+		s := &session{
+			client:   client,
+			thread:   client.ResumeThread("thread-99", codexsdk.ThreadOptions{}),
+			threadID: "thread-99",
+		}
+		ok, err := s.SteerMessage(context.Background(), "focus on edge cases")
+		if err != nil || !ok {
+			t.Fatalf("SteerMessage = (%t, %v), want (true, nil)", ok, err)
+		}
+		if len(calls) != 2 || calls[0] != "thread/read" || calls[1] != "turn/steer" {
+			t.Fatalf("RPC call order = %v, want [thread/read turn/steer]", calls)
+		}
+		if steerParams["threadId"] != "thread-99" || steerParams["expectedTurnId"] != "turn-live" {
+			t.Fatalf("steerParams = %#v", steerParams)
+		}
+
+		// Cached turnID should avoid a second thread/read.
+		ok, err = s.SteerMessage(context.Background(), "second note")
+		if err != nil || !ok {
+			t.Fatalf("second SteerMessage = (%t, %v), want (true, nil)", ok, err)
+		}
+		if len(calls) != 3 || calls[2] != "turn/steer" {
+			t.Fatalf("cached steer calls = %v", calls)
+		}
+	})
+
+	t.Run("SteerMessage clears cached turnID on steer error and returns false", func(t *testing.T) {
+		exec := &closeSessionRPCExec{call: func(_ context.Context, method string, _ map[string]any) (json.RawMessage, error) {
+			if method == "turn/steer" {
+				return nil, errors.New("turn already finished")
+			}
+			return json.RawMessage(`{"thread":{"turns":[]}}`), nil
+		}}
+		client := codexsdk.NewCodexWithExec(exec, codexsdk.CodexOptions{})
+		s := &session{
+			client:       client,
+			thread:       client.ResumeThread("thread-99", codexsdk.ThreadOptions{}),
+			threadID:     "thread-99",
+			activeTurnID: "stale-turn",
+		}
+		ok, err := s.SteerMessage(context.Background(), "late note")
+		if err != nil || ok {
+			t.Fatalf("SteerMessage = (%t, %v), want (false, nil)", ok, err)
+		}
+		if s.getActiveTurnID() != "" {
+			t.Fatalf("expected activeTurnID cleared after error, got %q", s.getActiveTurnID())
+		}
+	})
+}

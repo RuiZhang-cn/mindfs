@@ -124,3 +124,92 @@ export async function normalizePastedFiles(files: File[]): Promise<File[]> {
   return Promise.all(files.map((file) => normalizePastedFile(file)));
 }
 
+export function hasClipboardPlainText(dataTransfer: DataTransfer | null | undefined): boolean {
+  if (!dataTransfer || typeof dataTransfer.getData !== "function") {
+    return false;
+  }
+  return !!(dataTransfer.getData("text/plain") || dataTransfer.getData("text/uri-list"));
+}
+
+export type PasteShortcutEventLike = {
+  key: string;
+  ctrlKey: boolean;
+  shiftKey: boolean;
+  altKey: boolean;
+  metaKey: boolean;
+  repeat?: boolean;
+  isComposing?: boolean;
+  keyCode?: number;
+};
+
+const CLIPBOARD_FILES_MAGIC = "MFCF";
+const CLIPBOARD_FILES_VERSION = 1;
+const utf8Decoder = new TextDecoder();
+
+export function decodeHostClipboardFiles(buffer: ArrayBuffer): File[] {
+  if (buffer.byteLength < 9) {
+    throw new Error("Invalid clipboard payload header");
+  }
+  const bytes = new Uint8Array(buffer);
+  const view = new DataView(buffer);
+  const magic = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]);
+  if (magic !== CLIPBOARD_FILES_MAGIC || bytes[4] !== CLIPBOARD_FILES_VERSION) {
+    throw new Error("Unsupported clipboard payload format");
+  }
+
+  const count = view.getUint32(5, false);
+  const files: File[] = [];
+  let offset = 9;
+
+  for (let index = 0; index < count; index += 1) {
+    if (offset + 4 > view.byteLength) {
+      throw new Error("Truncated clipboard file name length");
+    }
+    const nameLength = view.getUint32(offset, false);
+    offset += 4;
+    if (offset + nameLength > view.byteLength) {
+      throw new Error("Truncated clipboard file name");
+    }
+    const name = utf8Decoder.decode(bytes.subarray(offset, offset + nameLength));
+    offset += nameLength;
+
+    if (offset + 16 > view.byteLength) {
+      throw new Error("Truncated clipboard file metadata");
+    }
+    const modTimeMs = view.getBigInt64(offset, false);
+    offset += 8;
+    const dataLengthBig = view.getBigUint64(offset, false);
+    offset += 8;
+    if (dataLengthBig > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new Error("Clipboard file too large");
+    }
+    const dataLength = Number(dataLengthBig);
+    if (offset + dataLength > view.byteLength) {
+      throw new Error("Truncated clipboard file data");
+    }
+    const payload = bytes.slice(offset, offset + dataLength);
+    offset += dataLength;
+
+    const lastModified = modTimeMs > 0n && modTimeMs <= BigInt(Number.MAX_SAFE_INTEGER)
+      ? Number(modTimeMs)
+      : Date.now();
+    files.push(new File([payload], name || `clipboard-file-${index + 1}`, {
+      type: "",
+      lastModified,
+    }));
+  }
+
+  return files;
+}
+
+export function isPasteKeyboardShortcut(event: PasteShortcutEventLike | null | undefined): boolean {
+  if (!event || event.repeat || event.isComposing || event.keyCode === 229 || event.altKey || event.metaKey) {
+    return false;
+  }
+  const key = String(event.key || "");
+  if (event.ctrlKey && !event.shiftKey && key.toLowerCase() === "v") {
+    return true;
+  }
+  return !event.ctrlKey && event.shiftKey && key === "Insert";
+}
+

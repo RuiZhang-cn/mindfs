@@ -622,6 +622,85 @@ func (h *StreamHub) PromoteQueuedSessionMessage(sessionKey, queueID string) ([]Q
 	return cloneQueue(state.Queue), true
 }
 
+func (h *StreamHub) HasSteerableQueuedMessages(sessionKey string) bool {
+	if blank(sessionKey) {
+		return false
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if h.edits[sessionKey] {
+		return false
+	}
+	state := h.pendingSessions[sessionKey]
+	return state != nil && state.Active && !state.QueueFrozen && len(state.Queue) > 0
+}
+
+func (h *StreamHub) PeekSteerableQueuedMessages(sessionKey string) (string, []QueuedUserMessage, bool) {
+	if blank(sessionKey) {
+		return "", nil, false
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if h.edits[sessionKey] {
+		return "", nil, false
+	}
+	state := h.pendingSessions[sessionKey]
+	if state == nil || !state.Active || state.QueueFrozen || len(state.Queue) == 0 {
+		return "", nil, false
+	}
+	return state.RootID, cloneQueue(state.Queue), true
+}
+
+func (h *StreamHub) CommitSteeredQueuedMessage(sessionKey, queueID string) (QueuedUserMessage, []QueuedUserMessage, bool) {
+	if blank(sessionKey) || strings.TrimSpace(queueID) == "" {
+		return QueuedUserMessage{}, nil, false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.edits[sessionKey] {
+		return QueuedUserMessage{}, nil, false
+	}
+	state := h.pendingSessions[sessionKey]
+	if state == nil || !state.Active || state.QueueFrozen || len(state.Queue) == 0 {
+		return QueuedUserMessage{}, nil, false
+	}
+	index := -1
+	for i := range state.Queue {
+		if state.Queue[i].ID == queueID {
+			index = i
+			break
+		}
+	}
+	if index < 0 {
+		return QueuedUserMessage{}, cloneQueue(state.Queue), false
+	}
+	item := state.Queue[index]
+	state.Queue = append(state.Queue[:index], state.Queue[index+1:]...)
+	state.UpdatedAt = time.Now().UTC()
+	h.clearReplayStatesForSessionLocked(sessionKey)
+	return item, cloneQueue(state.Queue), true
+}
+
+func (h *StreamHub) ClaimAllSteerableQueuedMessages(sessionKey string) (string, []QueuedUserMessage, []QueuedUserMessage, bool) {
+	if blank(sessionKey) {
+		return "", nil, nil, false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.edits[sessionKey] {
+		return "", nil, nil, false
+	}
+	state := h.pendingSessions[sessionKey]
+	if state == nil || !state.Active || state.QueueFrozen || len(state.Queue) == 0 {
+		return "", nil, nil, false
+	}
+	claimed := cloneQueue(state.Queue)
+	state.Queue = nil
+	state.UpdatedAt = time.Now().UTC()
+	h.clearReplayStatesForSessionLocked(sessionKey)
+	return state.RootID, claimed, nil, true
+}
+
 func (h *StreamHub) SetPendingReply(rootID, sessionKey, sessionTitle string) {
 	if blank(sessionKey) {
 		return
@@ -712,7 +791,8 @@ func isAuxiliarySummaryBoundary(eventType string) bool {
 		agenttypes.EventTypeToolUpdate,
 		agenttypes.EventTypeTodoUpdate,
 		agenttypes.EventTypePlanUpdate,
-		agenttypes.EventTypeCompact:
+		agenttypes.EventTypeCompact,
+		agenttypes.EventTypeSteerMessage:
 		return true
 	default:
 		return false

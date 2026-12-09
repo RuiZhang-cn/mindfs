@@ -112,6 +112,8 @@ JSON
 未指定时沿用选中模板配置，可通过 -agents 查询可用配置。
 create_worktree 决定工作区隔离；worktree_branch_mode=new 新建分支（名称省略则生成），
 existing 使用已有分支（worktree_branch 必填）。关闭配置不会删除已有 worktree。
+并发上限取模板 max_concurrency，按任务组（独立任务按模板）计数，worktree 与非 worktree 任务分开计数。
+非 worktree 任务共用项目工作目录（如 SVN 项目），并发时须按文件/模块切分，避免多个任务改同一文件；需要串行时把模板 max_concurrency 设为 1。
 如何集成、提交和合并代码由父会话明确，系统不自动合并分支。
 
 #### 编写 input

@@ -19,7 +19,7 @@ const sandbox = {
 };
 vm.runInNewContext(compiled, sandbox, { filename: sourcePath });
 
-const { applyPinnedSnapshotToSessions, mergeSessionItems } = sandbox.exports;
+const { applyPinnedSnapshotToSessions, mergeSessionItems, promotePendingSessionInList } = sandbox.exports;
 
 const merged = mergeSessionItems(
   [
@@ -60,3 +60,74 @@ const unpinned = applyPinnedSnapshotToSessions(merged, "root", ["pin-a"]);
 
 assert.equal(unpinned.find((item) => item.key === "pin-b")?.pinned_at, undefined);
 assert.equal(JSON.stringify(unpinned.map((item) => item.key)), JSON.stringify(["pin-a", "new", "pin-b", "old"]));
+
+const promotedNormal = promotePendingSessionInList(
+  [
+    {
+      key: "pending-1",
+      session_key: "pending-1",
+      root_id: "root",
+      name: "New session",
+      updated_at: "2026-07-30T13:00:00.000Z",
+    },
+    ...unpinned,
+  ],
+  "pending-1",
+  "real-1",
+  {
+    root_id: "root",
+    name: "",
+    updated_at: "2026-07-30T13:00:01.000Z",
+    pending: true,
+  },
+  "Fallback New",
+);
+assert.equal(promotedNormal.some((item) => item.key === "pending-1"), false);
+assert.equal(promotedNormal.filter((item) => item.key === "real-1").length, 1);
+assert.equal(promotedNormal.find((item) => item.key === "real-1")?.name, "Fallback New");
+assert.equal(promotedNormal.find((item) => item.key === "real-1")?.pending, true);
+
+const promotedDedup = promotePendingSessionInList(
+  [
+    {
+      key: "pending-1",
+      session_key: "pending-1",
+      root_id: "root",
+      name: "New session",
+      updated_at: "2026-07-30T13:00:00.000Z",
+    },
+    {
+      key: "real-1",
+      session_key: "real-1",
+      root_id: "root",
+      name: "Server Suggested Title",
+      updated_at: "2026-07-30T13:00:02.000Z",
+    },
+    ...unpinned,
+  ],
+  "pending-1",
+  "real-1",
+  {
+    root_id: "root",
+    name: "",
+    updated_at: "2026-07-30T13:00:01.000Z",
+    pending: true,
+  },
+  "Fallback New",
+);
+assert.equal(promotedDedup.some((item) => item.key === "pending-1"), false);
+assert.equal(promotedDedup.filter((item) => item.key === "real-1").length, 1);
+assert.equal(promotedDedup.find((item) => item.key === "real-1")?.name, "Server Suggested Title");
+assert.equal(promotedDedup.find((item) => item.key === "real-1")?.pending, true);
+
+const listWithoutPending = [...unpinned];
+assert.equal(
+  promotePendingSessionInList(
+    listWithoutPending,
+    "pending-missing",
+    "real-1",
+    { root_id: "root", pending: true },
+    "Fallback New",
+  ),
+  listWithoutPending,
+);

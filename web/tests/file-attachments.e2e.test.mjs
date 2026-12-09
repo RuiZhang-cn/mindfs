@@ -101,3 +101,101 @@ test("native file drag adds mixed attachments and rejects files without a select
     assert.equal(page.url().includes("file-attachments.html"), true, "Dropping a file must not navigate away");
   } finally { await cdp.detach(); await page.close(); }
 });
+
+function buildMFCFBuffer(items) {
+  const encoder = new TextEncoder();
+  const chunks = [];
+  const header = new Uint8Array(9);
+  header.set([0x4d, 0x46, 0x43, 0x46, 1], 0);
+  new DataView(header.buffer).setUint32(5, items.length, false);
+  chunks.push(header);
+  for (const item of items) {
+    const nameBytes = encoder.encode(item.name);
+    const meta = new Uint8Array(4 + nameBytes.length + 16);
+    const view = new DataView(meta.buffer);
+    view.setUint32(0, nameBytes.length, false);
+    meta.set(nameBytes, 4);
+    view.setBigInt64(4 + nameBytes.length, BigInt(item.modTime || 0), false);
+    view.setBigUint64(4 + nameBytes.length + 8, BigInt(item.data.byteLength), false);
+    chunks.push(meta, item.data);
+  }
+  const total = chunks.reduce((sum, c) => sum + c.byteLength, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.byteLength;
+  }
+  return Buffer.from(out);
+}
+
+test("RDP virtual file paste works via empty paste event and Zen keydown fallback", async () => {
+  const pngBytes = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+  const mfcfBody = buildMFCFBuffer([
+    { name: "wechat_rdp.dat", modTime: 1700000000123, data: pngBytes },
+    { name: "报价单.pdf", modTime: 0, data: new TextEncoder().encode("%PDF-1.7") },
+  ]);
+
+  let clipboardRequests = 0;
+  const page1 = await openComposer();
+  try {
+    await page1.route("**/api/clipboard/files", (route) => {
+      clipboardRequests += 1;
+      return route.fulfill({
+        status: 200,
+        headers: { "Content-Type": "application/x-mindfs-clipboard-files" },
+        body: mfcfBody,
+      });
+    });
+
+    const editor = page1.locator(".token-editor-input");
+    await editor.fill("Keep draft");
+
+    // Normal text paste after Ctrl+V must NOT query host clipboard backend.
+    await editor.evaluate((element) => {
+      element.dispatchEvent(new KeyboardEvent("keydown", { key: "v", code: "KeyV", ctrlKey: true, bubbles: true, cancelable: true }));
+      const text = new DataTransfer();
+      text.setData("text/plain", " normal");
+      element.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: text }));
+    });
+    await page1.waitForFunction(() => document.querySelector(".token-editor-input")?.innerText === "Keep draft normal");
+    await page1.waitForTimeout(80);
+    assert.equal(clipboardRequests, 0);
+
+    // Chrome/Edge path: empty DataTransfer paste event falls back to /api/clipboard/files.
+    await editor.evaluate((element) => {
+      element.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: new DataTransfer() }));
+    });
+    await page1.getByRole("button", { name: "Remove attachment wechat_rdp.png", exact: true }).waitFor();
+    await page1.getByRole("button", { name: "Remove attachment 报价单.pdf", exact: true }).waitFor();
+    assert.equal(clipboardRequests, 1);
+    assert.equal(await editor.innerText(), "Keep draft normal");
+  } finally {
+    await page1.close();
+  }
+
+  // Zen/Firefox path: Ctrl+V keydown without subsequent paste event triggers fallback after 40ms.
+  const page2 = await openComposer();
+  try {
+    let zenRequests = 0;
+    await page2.route("**/api/clipboard/files", (route) => {
+      zenRequests += 1;
+      return route.fulfill({
+        status: 200,
+        headers: { "Content-Type": "application/x-mindfs-clipboard-files" },
+        body: mfcfBody,
+      });
+    });
+    const editor = page2.locator(".token-editor-input");
+    await editor.fill("Zen draft");
+    await editor.evaluate((element) => {
+      element.dispatchEvent(new KeyboardEvent("keydown", { key: "v", code: "KeyV", ctrlKey: true, bubbles: true, cancelable: true }));
+    });
+    await page2.getByRole("button", { name: "Remove attachment wechat_rdp.png", exact: true }).waitFor();
+    await page2.getByRole("button", { name: "Remove attachment 报价单.pdf", exact: true }).waitFor();
+    assert.equal(zenRequests, 1);
+    assert.equal(await editor.innerText(), "Zen draft");
+  } finally {
+    await page2.close();
+  }
+});

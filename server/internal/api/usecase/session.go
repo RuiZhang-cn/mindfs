@@ -1381,6 +1381,7 @@ type SuggestSessionNameInput struct {
 	Agent        string
 	Model        string
 	FirstMessage string
+	ExpectedName string
 }
 
 var (
@@ -1391,9 +1392,15 @@ var (
 )
 
 type activeTurnState struct {
+	rootID         string
+	sessionKey     string
+	agentName      string
+	rootAbs        string
 	cancel         context.CancelFunc
 	session        agenttypes.Session
 	canceledByUser bool
+	steerMu        sync.Mutex
+	recordSteer    func(agenttypes.SteeredUserMessage)
 }
 
 func getSessionSendLock(sessionKey string) *sync.Mutex {
@@ -1416,7 +1423,11 @@ func registerActiveTurn(rootID, sessionKey string, cancel context.CancelFunc) {
 		return
 	}
 	activeTurnsMu.Lock()
-	activeTurns[activeTurnKey(rootID, sessionKey)] = &activeTurnState{cancel: cancel}
+	activeTurns[activeTurnKey(rootID, sessionKey)] = &activeTurnState{
+		rootID:     rootID,
+		sessionKey: sessionKey,
+		cancel:     cancel,
+	}
 	activeTurnsMu.Unlock()
 }
 
@@ -1430,6 +1441,98 @@ func setActiveTurnSession(rootID, sessionKey string, sess agenttypes.Session) {
 		state.session = sess
 	}
 	activeTurnsMu.Unlock()
+}
+
+func configureActiveTurnRuntime(rootID, sessionKey, agentName, rootAbs string, sess agenttypes.Session, recordSteer func(agenttypes.SteeredUserMessage)) {
+	if strings.TrimSpace(rootID) == "" || strings.TrimSpace(sessionKey) == "" {
+		return
+	}
+	activeTurnsMu.Lock()
+	state := activeTurns[activeTurnKey(rootID, sessionKey)]
+	if state != nil {
+		state.agentName = strings.TrimSpace(agentName)
+		state.rootAbs = strings.TrimSpace(rootAbs)
+		if sess != nil {
+			state.session = sess
+		}
+		if recordSteer != nil {
+			state.recordSteer = recordSteer
+		}
+	}
+	activeTurnsMu.Unlock()
+}
+
+// ActiveTurnSteerSession returns the steer-capable runtime session and lock for
+// an active turn, or (nil, false) when the turn is missing, canceled, or lacks
+// direct TurnSteerer support.
+func ActiveTurnSteerSession(rootID, sessionKey string) (sess agenttypes.TurnSteerer, steerMu *sync.Mutex, record func(agenttypes.SteeredUserMessage), ok bool) {
+	active := getActiveTurn(rootID, sessionKey)
+	if active == nil || active.canceledByUser || active.session == nil {
+		return nil, nil, nil, false
+	}
+	steerer, ok := active.session.(agenttypes.TurnSteerer)
+	if !ok {
+		return nil, nil, nil, false
+	}
+	return steerer, &active.steerMu, active.recordSteer, true
+}
+
+// FindActiveTurnForSteerClaim locates the active non-canceled turn matching an
+// external steer hook or shim request by runtime session id (or unique cwd match).
+func FindActiveTurnForSteerClaim(agentName, agentSessionID, cwd string) (rootID, sessionKey string, steerMu *sync.Mutex, record func(agenttypes.SteeredUserMessage), ok bool) {
+	trimmedAgent := strings.TrimSpace(agentName)
+	trimmedSessID := strings.TrimSpace(agentSessionID)
+	normalizedCwd := agent.NormalizeComparablePath(cwd)
+
+	activeTurnsMu.Lock()
+	defer activeTurnsMu.Unlock()
+
+	if trimmedSessID != "" {
+		for _, state := range activeTurns {
+			if state == nil || state.canceledByUser || state.session == nil {
+				continue
+			}
+			if trimmedAgent != "" && !strings.EqualFold(state.agentName, trimmedAgent) {
+				continue
+			}
+			if strings.TrimSpace(state.session.SessionID()) == trimmedSessID {
+				return state.rootID, state.sessionKey, &state.steerMu, state.recordSteer, true
+			}
+		}
+	}
+
+	if normalizedCwd == "" {
+		return "", "", nil, nil, false
+	}
+	var matched *activeTurnState
+	for _, state := range activeTurns {
+		if state == nil || state.canceledByUser || state.session == nil {
+			continue
+		}
+		if trimmedAgent != "" && !strings.EqualFold(state.agentName, trimmedAgent) {
+			continue
+		}
+		turnRoot := agent.NormalizeComparablePath(state.rootAbs)
+		if turnRoot == "" {
+			continue
+		}
+		if normalizedCwd == turnRoot || strings.HasPrefix(normalizedCwd, turnRoot+string(filepath.Separator)) || strings.HasPrefix(normalizedCwd, turnRoot+"/") {
+			if matched != nil {
+				// Ambiguous across multiple active turns in the same workspace; require exact session id.
+				return "", "", nil, nil, false
+			}
+			matched = state
+		}
+	}
+	if matched != nil {
+		return matched.rootID, matched.sessionKey, &matched.steerMu, matched.recordSteer, true
+	}
+	return "", "", nil, nil, false
+}
+
+// BuildSteerPrompt formats a steered user supplement with any attached selection context.
+func BuildSteerPrompt(content string, clientCtx ClientContext) string {
+	return buildUserPrompt(content, clientCtx)
 }
 
 func unregisterActiveTurn(rootID, sessionKey string) {
@@ -1590,7 +1693,11 @@ func (s *Service) SuggestSessionName(ctx context.Context, in SuggestSessionNameI
 		return nil, err
 	}
 	fallback := BuildFallbackSessionName(in.FirstMessage)
-	if strings.TrimSpace(current.Name) != fallback {
+	expected := strings.TrimSpace(in.ExpectedName)
+	if expected == "" {
+		expected = fallback
+	}
+	if strings.TrimSpace(current.Name) != expected {
 		return nil, nil
 	}
 
@@ -1613,7 +1720,7 @@ func (s *Service) SuggestSessionName(ctx context.Context, in SuggestSessionNameI
 	}
 
 	name := normalizeSessionNameCandidate(rawName)
-	if name == "" || name == fallback {
+	if name == "" || name == expected {
 		return nil, nil
 	}
 	renamed, err := manager.RenameIfRevision(ctx, in.SessionKey, name, current.NameRevision)
@@ -2323,6 +2430,7 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 		IsInitial:                     isInitial,
 		IncludeReplyTipsInUserMessage: includeReplyTipsInUserMessage,
 	})
+	var turnBufMu sync.Mutex
 	var responseText string
 	sawAssistantChunk := false
 	var lastContextWindow agenttypes.ContextWindow
@@ -2332,7 +2440,8 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 	defer manager.ClearPendingExchangeAux(context.Background(), current.Key)
 	var thoughtBuffer strings.Builder
 	currentThoughtID := ""
-	flushThought := func() {
+	lastResponseUpdateType := ""
+	flushThoughtLocked := func() {
 		thought := thoughtBuffer.String()
 		if strings.TrimSpace(thought) == "" {
 			thoughtBuffer.Reset()
@@ -2349,7 +2458,93 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 			ThoughtID: thoughtID,
 		})
 	}
-	lastResponseUpdateType := ""
+	recordSteer := func(msg agenttypes.SteeredUserMessage) {
+		if strings.TrimSpace(msg.Content) == "" {
+			return
+		}
+		if msg.Timestamp.IsZero() {
+			msg.Timestamp = time.Now().UTC()
+		} else {
+			msg.Timestamp = msg.Timestamp.UTC()
+		}
+		if strings.TrimSpace(msg.ID) == "" {
+			msg.ID = "steer-" + randomHex(8)
+		}
+		turnBufMu.Lock()
+		flushThoughtLocked()
+		line := currentAssistantLine(responseText)
+		msgCopy := msg
+		auxBuffer = append(auxBuffer, session.ExchangeAux{
+			Seq:   plannedAssistantSeq,
+			Line:  line,
+			Steer: &msgCopy,
+		})
+		lastResponseUpdateType = string(agenttypes.EventTypeSteerMessage)
+		turnBufMu.Unlock()
+		if in.OnUpdate != nil {
+			in.OnUpdate(agenttypes.Event{
+				Type:      agenttypes.EventTypeSteerMessage,
+				SessionID: sess.SessionID(),
+				Data:      msgCopy,
+			})
+		}
+	}
+	configureActiveTurnRuntime(in.RootID, current.Key, in.Agent, rootAbs, sess, recordSteer)
+	var toolTrackMu sync.Mutex
+	toolStartedAt := make(map[string]time.Time)
+	toolMaxBytes := make(map[string]int)
+	toolKinds := make(map[string]agenttypes.ToolKind)
+	enrichToolTimingMeta := func(toolCall agenttypes.ToolCall) agenttypes.ToolCall {
+		now := time.Now()
+		key := strings.TrimSpace(toolCall.CallID)
+		payloadBytes := toolCallPayloadBytes(toolCall)
+		toolTrackMu.Lock()
+		var started time.Time
+		if key != "" {
+			var exists bool
+			started, exists = toolStartedAt[key]
+			if !exists {
+				started = now
+				toolStartedAt[key] = started
+			}
+			if payloadBytes > toolMaxBytes[key] {
+				toolMaxBytes[key] = payloadBytes
+			} else {
+				payloadBytes = toolMaxBytes[key]
+			}
+			if toolCall.Kind != "" {
+				toolKinds[key] = toolCall.Kind
+			} else if knownKind, ok := toolKinds[key]; ok {
+				toolCall.Kind = knownKind
+			}
+		} else {
+			started = now
+		}
+		toolTrackMu.Unlock()
+
+		meta := make(map[string]any, len(toolCall.Meta)+4)
+		for k, v := range toolCall.Meta {
+			meta[k] = v
+		}
+		if existingStarted, ok := meta["startedAtMs"]; !ok || existingStarted == nil {
+			meta["startedAtMs"] = started.UnixMilli()
+		}
+		meta["updatedAtMs"] = now.UnixMilli()
+		if payloadBytes > 0 {
+			meta["receivedBytes"] = payloadBytes
+		}
+		if session.IsTerminalToolCallStatus(toolCall.Status) {
+			if _, hasDuration := meta["durationMs"]; !hasDuration {
+				durMs := now.Sub(started).Milliseconds()
+				if durMs < 0 {
+					durMs = 0
+				}
+				meta["durationMs"] = durMs
+			}
+		}
+		toolCall.Meta = meta
+		return toolCall
+	}
 	claudeSubagents := newClaudeSubagentRouter(subagentSessionInput{
 		RootID:      in.RootID,
 		Parent:      current,
@@ -2369,6 +2564,12 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 			if claudeSubagents.Handle(context.Background(), update) {
 				return
 			}
+			if update.Type == agenttypes.EventTypeToolCall || update.Type == agenttypes.EventTypeToolUpdate {
+				if toolCall, ok := update.Data.(agenttypes.ToolCall); ok {
+					update.Data = enrichToolTimingMeta(toolCall)
+				}
+			}
+			turnBufMu.Lock()
 			switch update.Type {
 			case agenttypes.EventTypeThoughtChunk:
 				if chunk, ok := update.Data.(agenttypes.ThoughtChunk); ok && chunk.Content != "" {
@@ -2380,40 +2581,29 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 					thoughtBuffer.WriteString(chunk.Content)
 				}
 			case agenttypes.EventTypeToolCall, agenttypes.EventTypeToolUpdate, agenttypes.EventTypeTodoUpdate, agenttypes.EventTypePlanUpdate, agenttypes.EventTypeCompact, agenttypes.EventTypeMessageChunk, agenttypes.EventTypeMessageDone:
-				flushThought()
+				flushThoughtLocked()
 			}
 			clientUpdate := compactAgentUpdate(update)
+			var pendingToolToPersist *agenttypes.ToolCall
+			var subagentTool *agenttypes.ToolCall
 			if update.Type == agenttypes.EventTypeToolCall || update.Type == agenttypes.EventTypeToolUpdate {
-				if toolCall, ok := update.Data.(agenttypes.ToolCall); ok && toolCall.IsWriteOperation() {
-					for _, path := range toolCall.GetAffectedPaths() {
-						if watcher == nil {
-							continue
-						}
-						recordPath := relatedFileRecordPath(managedRootAbs, rootAbs, path)
-						if update.Type == agenttypes.EventTypeToolCall && toolCall.Status == "running" {
-							watcher.RecordPendingWrite(current.Key, recordPath)
-						}
-						if update.Type == agenttypes.EventTypeToolUpdate || toolCall.Status == "complete" {
-							watcher.RecordSessionFile(current.Key, recordPath)
+				if toolCall, ok := update.Data.(agenttypes.ToolCall); ok {
+					if toolCall.IsWriteOperation() {
+						for _, path := range toolCall.GetAffectedPaths() {
+							if watcher == nil {
+								continue
+							}
+							recordPath := relatedFileRecordPath(managedRootAbs, rootAbs, path)
+							if update.Type == agenttypes.EventTypeToolCall && toolCall.Status == "running" {
+								watcher.RecordPendingWrite(current.Key, recordPath)
+							}
+							if update.Type == agenttypes.EventTypeToolUpdate || toolCall.Status == "complete" {
+								watcher.RecordSessionFile(current.Key, recordPath)
+							}
 						}
 					}
-				}
-				if toolCall, ok := update.Data.(agenttypes.ToolCall); ok {
-					s.ensureSubagentSessions(context.Background(), subagentSessionInput{
-						RootID:      in.RootID,
-						Parent:      current,
-						Agent:       in.Agent,
-						Model:       in.Model,
-						Mode:        in.Mode,
-						Effort:      in.Effort,
-						FastService: in.FastService,
-						RootAbs:     rootAbs,
-						Pool:        agentPool,
-						Manager:     manager,
-						ToolCall:    toolCall,
-						OnCreated:   in.OnSubSessionCreated,
-						OnUpdate:    in.OnSubSessionUpdate,
-					})
+					toolCallForSubagent := toolCall
+					subagentTool = &toolCallForSubagent
 					if shouldPersistToolCallAux(toolCall) {
 						toolCallCopy := toolCall
 						auxBuffer = append(auxBuffer, session.ExchangeAux{
@@ -2421,7 +2611,7 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 							Line:     currentAssistantLine(responseText),
 							ToolCall: &toolCallCopy,
 						})
-						_ = manager.UpsertPendingExchangeAux(context.Background(), current.Key, session.ExchangeAux{ToolCall: &toolCallCopy})
+						pendingToolToPersist = &toolCallCopy
 					}
 				}
 			}
@@ -2474,6 +2664,27 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 				update.Type == agenttypes.EventTypeCompact {
 				lastResponseUpdateType = string(update.Type)
 			}
+			turnBufMu.Unlock()
+			if subagentTool != nil {
+				s.ensureSubagentSessions(context.Background(), subagentSessionInput{
+					RootID:      in.RootID,
+					Parent:      current,
+					Agent:       in.Agent,
+					Model:       in.Model,
+					Mode:        in.Mode,
+					Effort:      in.Effort,
+					FastService: in.FastService,
+					RootAbs:     rootAbs,
+					Pool:        agentPool,
+					Manager:     manager,
+					ToolCall:    *subagentTool,
+					OnCreated:   in.OnSubSessionCreated,
+					OnUpdate:    in.OnSubSessionUpdate,
+				})
+			}
+			if pendingToolToPersist != nil {
+				_ = manager.UpsertPendingExchangeAux(context.Background(), current.Key, session.ExchangeAux{ToolCall: pendingToolToPersist})
+			}
 			if watcher != nil {
 				watcher.MarkSessionActive(current.Key)
 			}
@@ -2523,11 +2734,18 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 				sendErr = recoveredErr
 			} else {
 				sess = recoveredSess
+				configureActiveTurnRuntime(in.RootID, current.Key, in.Agent, rootAbs, sess, nil)
 				sendErr = nil
 			}
 		}
 	}
-	flushThought()
+	turnBufMu.Lock()
+	flushThoughtLocked()
+	persistedResponseText := responseText
+	persistedAux := append([]session.ExchangeAux(nil), auxBuffer...)
+	persistedContextWindow := lastContextWindow
+	persistedTokenUsage := turnTokenUsage
+	turnBufMu.Unlock()
 	claudeSubagents.FinishAll()
 	if in.OnUserCanceled != nil && (sendErr == nil || isCanceledTurnError(sendErr)) &&
 		activeTurnCanceledByUser(in.RootID, current.Key) {
@@ -2551,7 +2769,7 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 	}
 	modelDisplayName := s.resolveExchangeModelDisplayName(in.Agent, resolvedModel)
 	exchangeCtx := session.WithExchangeModelDisplayName(ctx, modelDisplayName)
-	agentExchangeCtx := session.WithExchangeTokenUsage(exchangeCtx, turnTokenUsage)
+	agentExchangeCtx := session.WithExchangeTokenUsage(exchangeCtx, persistedTokenUsage)
 	if err := manager.UpdateModel(ctx, current, resolvedModel); err != nil {
 		return err
 	}
@@ -2559,14 +2777,14 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 		log.Printf("[session] persist.user.error root=%s session=%s agent=%s err=%v", in.RootID, current.Key, in.Agent, err)
 		return err
 	}
-	if err := manager.AddExchangeForAgent(agentExchangeCtx, current, "agent", responseText, in.Agent, resolvedMode, resolvedEffort, resolvedFastService); err != nil {
+	if err := manager.AddExchangeForAgent(agentExchangeCtx, current, "agent", persistedResponseText, in.Agent, resolvedMode, resolvedEffort, resolvedFastService); err != nil {
 		log.Printf("[session] persist.agent.error root=%s session=%s agent=%s err=%v", in.RootID, current.Key, in.Agent, err)
 		return err
 	}
-	if err := manager.UpdateLastContextWindow(ctx, current, lastContextWindow); err != nil {
+	if err := manager.UpdateLastContextWindow(ctx, current, persistedContextWindow); err != nil {
 		return err
 	}
-	for _, aux := range dedupeExchangeAuxBuffer(auxBuffer) {
+	for _, aux := range dedupeExchangeAuxBuffer(persistedAux) {
 		aux = hydratePendingToolCallAux(ctx, manager, current.Key, aux)
 		if err := manager.AddExchangeAux(ctx, current.Key, aux); err != nil {
 			return err
@@ -3686,6 +3904,7 @@ func dedupeExchangeAuxBuffer(items []session.ExchangeAux) []session.ExchangeAux 
 	seenToolCallIDs := make(map[string]int, len(items))
 	seenPlanIDs := make(map[string]struct{}, len(items))
 	seenCompactIDs := make(map[string]struct{}, len(items))
+	seenSteerIDs := make(map[string]struct{}, len(items))
 	seenTodo := false
 	out := make([]session.ExchangeAux, 0, len(items))
 	for i := len(items) - 1; i >= 0; i-- {
@@ -3727,6 +3946,15 @@ func dedupeExchangeAuxBuffer(items []session.ExchangeAux) []session.ExchangeAux 
 					continue
 				}
 				seenCompactIDs[compactID] = struct{}{}
+			}
+		}
+		if item.Steer != nil {
+			steerID := strings.TrimSpace(item.Steer.ID)
+			if steerID != "" {
+				if _, exists := seenSteerIDs[steerID]; exists {
+					continue
+				}
+				seenSteerIDs[steerID] = struct{}{}
 			}
 		}
 		out = append(out, item)
@@ -3892,6 +4120,21 @@ func normalizeAgentUpdatePaths(root pathNormalizer, update agenttypes.Event) age
 	}
 	update.Data = toolCall
 	return update
+}
+
+func toolCallPayloadBytes(toolCall agenttypes.ToolCall) int {
+	bytes := 0
+	for _, item := range toolCall.Content {
+		bytes += len(item.Text)
+	}
+	if len(toolCall.Meta) > 0 {
+		for _, key := range []string{"input", "output"} {
+			if s, ok := toolCall.Meta[key].(string); ok {
+				bytes += len(s)
+			}
+		}
+	}
+	return bytes
 }
 
 func compactAgentUpdate(update agenttypes.Event) agenttypes.Event {

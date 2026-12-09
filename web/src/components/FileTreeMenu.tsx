@@ -4,7 +4,7 @@ import { useI18n, type MessageKey } from "../i18n";
 type MenuCategory = "files" | "agents" | "sessions" | "appearance" | "connections";
 type MenuEntryProps = {
   "data-menu-category"?: MenuCategory;
-  "data-menu-action"?: "add-project" | "transfer" | "guide";
+  "data-menu-action"?: "add-project" | "transfer" | "guide" | "restart";
   "data-menu-order"?: number;
 };
 
@@ -54,5 +54,6 @@ export function FileTreeMenu({ children, onCategoryChange }: { children: React.R
     {divider}
     {action("transfer")}
     {action("guide")}
+    {action("restart")}
   </div>;
 }

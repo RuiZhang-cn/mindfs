@@ -68,6 +68,8 @@ type CapabilitySnapshot struct {
 	SupportsSessionTitle  bool
 	// SupportsForkDropUserTurns: session/fork honors `_meta["omp.forkDropUserTurns"]`.
 	SupportsForkDropUserTurns bool
+	// SupportsSessionSteering: agent accepts `_session/steering` mid-turn injection.
+	SupportsSessionSteering bool
 }
 
 type stderrHintState struct {
@@ -100,8 +102,19 @@ type sessionState struct {
 	// session: it covers history, not the turn that reported it.
 	costBaselineOnly bool
 	turnExtras       turnUsageExtras
-	onUpdate         func(SessionUpdate)
-	mu               sync.RWMutex
+	// pendingTools holds tool call ids that have not reached a terminal status.
+	// Antigravity backgrounds a long run_command, answers session/prompt with
+	// end_turn while that call is still in_progress, and only streams the real
+	// result later; a turn must stay open while this set is non-empty.
+	pendingTools map[string]struct{}
+	// lastEventAt is the receive time of the newest session/update, used to
+	// decide when a drained turn has finally gone quiet.
+	lastEventAt time.Time
+	// messageChunks counts agent_message_chunk updates so the drain can tell
+	// whether the reply produced by a background task has started to arrive.
+	messageChunks int
+	onUpdate      func(SessionUpdate)
+	mu            sync.RWMutex
 }
 
 type cumulativeTokenUsage struct {
@@ -184,6 +197,74 @@ func (s *sessionState) getConfigOptions() []acp.SessionConfigOption {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return cloneConfigOptions(s.configOptions)
+}
+
+// trackToolState records a tool call's lifecycle. Only `pending` and
+// `in_progress` count as outstanding: a backgrounded command keeps its call in
+// one of those states while the agent has already closed the turn.
+func (s *sessionState) trackToolState(callID string, status acp.ToolCallStatus) {
+	callID = strings.TrimSpace(callID)
+	if callID == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch status {
+	case "", acp.ToolCallStatusPending, acp.ToolCallStatusInProgress:
+		if s.pendingTools == nil {
+			s.pendingTools = map[string]struct{}{}
+		}
+		s.pendingTools[callID] = struct{}{}
+	default:
+		delete(s.pendingTools, callID)
+	}
+}
+
+func (s *sessionState) pendingToolCount() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.pendingTools)
+}
+
+// resetTurnTracking starts a new prompt turn: outstanding calls belong to the
+// previous turn and must not hold the new one open.
+func (s *sessionState) resetTurnTracking() {
+	s.mu.Lock()
+	s.pendingTools = nil
+	s.lastEventAt = time.Now()
+	s.mu.Unlock()
+}
+
+func (s *sessionState) touchEvent() {
+	s.mu.Lock()
+	s.lastEventAt = time.Now()
+	s.mu.Unlock()
+}
+
+// quietFor reports how long the session has gone without a session/update.
+func (s *sessionState) quietFor() time.Duration {
+	s.mu.RLock()
+	last := s.lastEventAt
+	s.mu.RUnlock()
+	if last.IsZero() {
+		return time.Duration(1<<63 - 1)
+	}
+	return time.Since(last)
+}
+
+func (s *sessionState) noteMessageChunk() {
+	s.mu.Lock()
+	s.messageChunks++
+	s.lastEventAt = time.Now()
+	s.mu.Unlock()
+}
+
+// messageChunkCount reports how many agent_message_chunk updates the session
+// has delivered, letting the drain detect that new reply text is streaming.
+func (s *sessionState) messageChunkCount() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.messageChunks
 }
 
 func (s *sessionState) setCommands(commands []acp.AvailableCommand) {
@@ -516,6 +597,18 @@ func (c *mindfsClient) SessionUpdate(ctx context.Context, params acp.SessionNoti
 		}
 	}
 
+	if params.Update.AgentMessageChunk != nil {
+		session.noteMessageChunk()
+	} else {
+		session.touchEvent()
+	}
+	if params.Update.ToolCall != nil {
+		session.trackToolState(string(params.Update.ToolCall.ToolCallId), params.Update.ToolCall.Status)
+	}
+	if params.Update.ToolCallUpdate != nil && params.Update.ToolCallUpdate.Status != nil {
+		session.trackToolState(string(params.Update.ToolCallUpdate.ToolCallId), *params.Update.ToolCallUpdate.Status)
+	}
+
 	if internalUpdate.Type != "" {
 		handler(internalUpdate)
 	} else {
@@ -758,6 +851,8 @@ func (p *Process) Initialize(ctx context.Context) error {
 		SupportsSessionTitle:  resp.AgentCapabilities.Meta["omp.sessionTitle"] == true,
 		SupportsForkDropUserTurns: resp.AgentCapabilities.SessionCapabilities.Fork != nil &&
 			resp.AgentCapabilities.Meta[forkDropUserTurnsMeta] == true,
+		SupportsSessionSteering: steeringSupportedFromMeta(resp.Meta) ||
+			steeringSupportedFromMeta(resp.AgentCapabilities.Meta),
 	}
 	return nil
 }
@@ -886,7 +981,22 @@ func (p *Process) ResumeSession(ctx context.Context, sessionKey, sessionID, cwd 
 	return nil
 }
 
-const forkDropUserTurnsMeta = "omp.forkDropUserTurns"
+const (
+	forkDropUserTurnsMeta = "omp.forkDropUserTurns"
+	sessionSteeringMethod = "_session/steering"
+)
+
+func steeringSupportedFromMeta(meta map[string]any) bool {
+	if len(meta) == 0 {
+		return false
+	}
+	raw, ok := meta["steering"].(map[string]any)
+	if !ok {
+		return false
+	}
+	supported, _ := raw["supported"].(bool)
+	return supported
+}
 
 // ErrForkDropUnsupported: the agent lacks the omp trailing-turn fork extension;
 // callers fall back to a fresh session.
@@ -950,6 +1060,7 @@ func (p *Process) SendMessage(ctx context.Context, sessionKey, content string) e
 	// Drop anything a previous turn's late usage_update left behind; this turn
 	// only reports its own deltas.
 	sess.resetTurnExtras()
+	sess.resetTurnTracking()
 
 	promptCtx, promptCancel := context.WithCancel(ctx)
 	promptID := time.Now().UnixNano()
@@ -967,6 +1078,16 @@ func (p *Process) SendMessage(ctx context.Context, sessionKey, content string) e
 	})
 	if err != nil {
 		return p.wrapPromptError(sessionKey, string(sess.ID), err)
+	}
+
+	// Antigravity backgrounds any run_command that outlives WaitMsBeforeAsync,
+	// answers this prompt with end_turn while that call is still in_progress,
+	// and only streams the real output once the task finishes. ACP has no
+	// agent-initiated turn, so closing here persists a half-turn and drops the
+	// late messages. Keep the turn open until the tool calls it started reach a
+	// terminal status and the session goes quiet.
+	if resp.StopReason == acp.StopReasonEndTurn {
+		p.drainBackgroundWork(promptCtx, sessionKey, sess)
 	}
 	var tokenUsage *types.TokenUsage
 	if resp.Usage != nil {
@@ -995,6 +1116,80 @@ func (p *Process) SendMessage(ctx context.Context, sessionKey, content string) e
 	return nil
 }
 
+// acpDrainQuietWindow is how long the session must stay silent after the
+// background task's reply text has started arriving before the drained turn is
+// considered finished. Every later chunk resets it.
+const acpDrainQuietWindow = 3 * time.Second
+
+// acpDrainReplyTimeout is how long to wait for the reply text a finished
+// background task produces. Measured against Antigravity: the terminal
+// tool_call_update lands ~28s after end_turn and the answer text only starts
+// ~13s after that, so a bare quiet window would close the turn too early.
+const acpDrainReplyTimeout = 90 * time.Second
+
+// acpDrainMaxWait bounds the drain so an agent that abandons a call without a
+// terminal status cannot pin a turn open forever. It must comfortably exceed a
+// realistic long production command; cancel still works at any time.
+const acpDrainMaxWait = 30 * time.Minute
+
+// drainBackgroundWork keeps a finished prompt turn open while the agent still
+// owns outstanding tool calls.
+//
+// Antigravity's run_command returns after WaitMsBeforeAsync (<=10s) and moves
+// the command to a background task. Its guidance tells the model to end the
+// turn there, which it does: session/prompt answers end_turn while the
+// run_command call is still in_progress, and the completion arrives as later
+// session/update notifications. Nothing restarts an ACP turn for the agent, so
+// without this the late output is streamed into a turn that already ended and
+// is lost on reload.
+func (p *Process) drainBackgroundWork(ctx context.Context, sessionKey string, sess *sessionState) {
+	if sess.pendingToolCount() == 0 {
+		return
+	}
+	start := time.Now()
+	chunksAtEndTurn := sess.messageChunkCount()
+	log.Printf("[agent/acp] turn.drain.begin agent=%s session_key=%s pending=%d",
+		p.agentLabel(), sessionKey, sess.pendingToolCount())
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	var toolsDoneAt time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			log.Printf("[agent/acp] turn.drain.canceled agent=%s session_key=%s pending=%d duration_ms=%d",
+				p.agentLabel(), sessionKey, sess.pendingToolCount(), time.Since(start).Milliseconds())
+			return
+		case <-ticker.C:
+		}
+		if elapsed := time.Since(start); elapsed > acpDrainMaxWait {
+			log.Printf("[agent/acp] turn.drain.timeout agent=%s session_key=%s pending=%d duration_ms=%d",
+				p.agentLabel(), sessionKey, sess.pendingToolCount(), elapsed.Milliseconds())
+			return
+		}
+		if sess.pendingToolCount() > 0 {
+			toolsDoneAt = time.Time{}
+			continue
+		}
+		if toolsDoneAt.IsZero() {
+			toolsDoneAt = time.Now()
+			log.Printf("[agent/acp] turn.drain.tools_done agent=%s session_key=%s duration_ms=%d",
+				p.agentLabel(), sessionKey, time.Since(start).Milliseconds())
+		}
+		// The task finished; its answer text may still be in flight. Close once
+		// that text has arrived and gone quiet, or when it plainly is not coming.
+		gotReply := sess.messageChunkCount() > chunksAtEndTurn
+		if gotReply && sess.quietFor() < acpDrainQuietWindow {
+			continue
+		}
+		if !gotReply && time.Since(toolsDoneAt) < acpDrainReplyTimeout {
+			continue
+		}
+		log.Printf("[agent/acp] turn.drain.done agent=%s session_key=%s duration_ms=%d reply=%t",
+			p.agentLabel(), sessionKey, time.Since(start).Milliseconds(), gotReply)
+		return
+	}
+}
+
 func (p *Process) CancelCurrentTurn(sessionKey string) error {
 	sess := p.getSessionByKey(sessionKey)
 	if sess == nil {
@@ -1003,6 +1198,50 @@ func (p *Process) CancelCurrentTurn(sessionKey string) error {
 	return p.conn.Cancel(context.Background(), acp.CancelNotification{
 		SessionId: sess.ID,
 	})
+}
+
+// SteerMessage sends a mid-turn supplement over `_session/steering` when the
+// ACP agent supports steering and currently owns an active turn.
+func (p *Process) SteerMessage(ctx context.Context, sessionKey, content string) (bool, error) {
+	if p == nil || p.conn == nil || !p.capability.SupportsSessionSteering {
+		return false, nil
+	}
+	if strings.TrimSpace(content) == "" {
+		return false, nil
+	}
+	sess := p.getSessionByKey(sessionKey)
+	if sess == nil || strings.TrimSpace(string(sess.ID)) == "" {
+		return false, nil
+	}
+	steerCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	rawResp, err := p.conn.CallExtension(steerCtx, sessionSteeringMethod, map[string]any{
+		"sessionId": sess.ID,
+		"prompt":    []acp.ContentBlock{acp.TextBlock(content)},
+		"_meta": map[string]any{
+			"steering": map[string]any{
+				"idleBehavior": "promptRequired",
+			},
+		},
+	})
+	if err != nil {
+		log.Printf("[agent/acp] steer.rpc_error agent=%s session_key=%s err=%v", p.agentLabel(), sessionKey, err)
+		return false, nil
+	}
+	return parseACPSteerOutcome(rawResp), nil
+}
+
+func parseACPSteerOutcome(rawResp json.RawMessage) bool {
+	if len(rawResp) == 0 {
+		return false
+	}
+	var parsed struct {
+		Outcome string `json:"outcome"`
+	}
+	if err := json.Unmarshal(rawResp, &parsed); err != nil {
+		return false
+	}
+	return parsed.Outcome == "injected" || parsed.Outcome == "startedNewTurn"
 }
 
 // ForgetSession removes only MindFS' local bookkeeping for a session.

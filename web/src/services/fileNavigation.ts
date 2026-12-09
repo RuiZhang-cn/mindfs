@@ -1,8 +1,20 @@
+function stripLeadingSlashBeforeWindowsDrive(value: string): string {
+  return /^\/([A-Za-z]:(?:\/|$))/.test(value) ? value.slice(1) : value;
+}
+
 export function normalizePathForRoot(value: string, rootPath?: string): string {
-  const path = String(value || "").replace(/\\/g, "/").replace(/\/+$/g, "");
-  const root = String(rootPath || "").replace(/\\/g, "/").replace(/\/+$/g, "");
-  if (root && path === root) return "";
-  if (root && path.startsWith(`${root}/`)) return path.slice(root.length + 1);
+  const path = stripLeadingSlashBeforeWindowsDrive(
+    String(value || "").replace(/\\/g, "/").replace(/\/+$/g, ""),
+  );
+  const root = stripLeadingSlashBeforeWindowsDrive(
+    String(rootPath || "").replace(/\\/g, "/").replace(/\/+$/g, ""),
+  );
+  if (!root) return path;
+  const windowsRoot = /^[A-Za-z]:(?:\/|$)/.test(root) && /^[A-Za-z]:(?:\/|$)/.test(path);
+  const normalizedPath = windowsRoot ? path.toLowerCase() : path;
+  const normalizedRoot = windowsRoot ? root.toLowerCase() : root;
+  if (normalizedPath === normalizedRoot) return "";
+  if (normalizedPath.startsWith(`${normalizedRoot}/`)) return path.slice(root.length + 1);
   return path;
 }
 

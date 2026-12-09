@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import {
   collectPastedFiles,
-  normalizePastedFile,
+  decodeHostClipboardFiles,
+  hasClipboardPlainText,
   hasTransferFiles,
+  isPasteKeyboardShortcut,
+  normalizePastedFile,
   sniffImageType,
 } from "../src/services/pasteFiles.ts";
 
@@ -79,5 +82,58 @@ assert.equal(hasTransferFiles(null), false);
 const directoryItem = { kind: "file", webkitGetAsEntry: () => ({ isDirectory: true }), getAsFile: () => new File([], "folder") };
 assert.deepEqual(collectPastedFiles({ items: [directoryItem], files: [new File([], "folder")] }), []);
 assert.deepEqual(collectPastedFiles({ items: [directoryItem, ...mixedTransfer.items], files: [] }), [pdfFile, emptyFile]);
+
+assert.equal(hasClipboardPlainText({ getData: (type) => (type === "text/plain" ? "hello" : "") }), true);
+assert.equal(hasClipboardPlainText({ getData: (type) => (type === "text/uri-list" ? "https://example.com" : "") }), true);
+assert.equal(hasClipboardPlainText({ getData: () => "" }), false);
+assert.equal(hasClipboardPlainText(null), false);
+
+assert.equal(isPasteKeyboardShortcut({ key: "v", ctrlKey: true, shiftKey: false, altKey: false, metaKey: false }), true);
+assert.equal(isPasteKeyboardShortcut({ key: "V", ctrlKey: true, shiftKey: false, altKey: false, metaKey: false }), true);
+assert.equal(isPasteKeyboardShortcut({ key: "Insert", ctrlKey: false, shiftKey: true, altKey: false, metaKey: false }), true);
+assert.equal(isPasteKeyboardShortcut({ key: "v", ctrlKey: true, shiftKey: true, altKey: false, metaKey: false }), false);
+assert.equal(isPasteKeyboardShortcut({ key: "v", ctrlKey: true, shiftKey: false, altKey: false, metaKey: false, repeat: true }), false);
+assert.equal(isPasteKeyboardShortcut({ key: "v", ctrlKey: true, shiftKey: false, altKey: false, metaKey: false, isComposing: true }), false);
+
+function encodeMFCF(items) {
+  const encoder = new TextEncoder();
+  const chunks = [];
+  const header = new Uint8Array(9);
+  header.set([0x4d, 0x46, 0x43, 0x46, 1], 0);
+  new DataView(header.buffer).setUint32(5, items.length, false);
+  chunks.push(header);
+  for (const item of items) {
+    const nameBytes = encoder.encode(item.name);
+    const meta = new Uint8Array(4 + nameBytes.length + 16);
+    const view = new DataView(meta.buffer);
+    view.setUint32(0, nameBytes.length, false);
+    meta.set(nameBytes, 4);
+    view.setBigInt64(4 + nameBytes.length, BigInt(item.modTime), false);
+    view.setBigUint64(4 + nameBytes.length + 8, BigInt(item.data.byteLength), false);
+    chunks.push(meta, item.data);
+  }
+  const total = chunks.reduce((sum, c) => sum + c.byteLength, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.byteLength;
+  }
+  return out.buffer;
+}
+
+const decoded = decodeHostClipboardFiles(encodeMFCF([
+  { name: "wechat_img.dat", modTime: 1700000000123, data: PNG_BYTES },
+  { name: "报价单.pdf", modTime: 0, data: new Uint8Array([0x25, 0x50, 0x44, 0x46]) },
+  { name: "空文件.bin", modTime: 0, data: new Uint8Array(0) },
+]));
+assert.equal(decoded.length, 3);
+assert.equal(decoded[0].name, "wechat_img.dat");
+assert.equal(decoded[0].lastModified, 1700000000123);
+assert.equal((await normalizePastedFile(decoded[0])).name, "wechat_img.png");
+assert.equal(decoded[1].name, "报价单.pdf");
+assert.equal(await decoded[1].text(), "%PDF");
+assert.equal(decoded[2].name, "空文件.bin");
+assert.equal(decoded[2].size, 0);
 
 console.log("paste-files: ok");

@@ -228,6 +228,7 @@ func (s *Service) setStatus(status Status) {
 
 func cloneRepository(ctx context.Context, repoURL, targetPath string) error {
 	cmd := exec.CommandContext(ctx, "git", "clone", "--depth=1", repoURL, targetPath)
+	configureGitCloneCommand(cmd)
 	var stderr bytes.Buffer
 	cmd.Stdout = ioDiscard{}
 	cmd.Stderr = &stderr

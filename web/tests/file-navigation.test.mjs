@@ -10,6 +10,9 @@ assert.equal(normalizePathForRoot("docs/README.md", root), "docs/README.md");
 assert.equal(normalizePathForRoot(root + "-other/README.md", root), root + "-other/README.md");
 assert.equal(normalizePathForRoot("C:\\other\\REPORT.md", "C:\\project"), "C:/other/REPORT.md");
 assert.equal(normalizePathForRoot("C:\\project\\README.md", "C:\\project"), "README.md");
+assert.equal(normalizePathForRoot("/C:/project/README.md", "C:\\project"), "README.md");
+assert.equal(normalizePathForRoot("c:/project/sub/A.java", "C:\\project"), "sub/A.java");
+assert.equal(normalizePathForRoot("/c:/project/sub/A.java", "C:\\project"), "sub/A.java");
 for (const status of [403, 404, 502, 503]) {
   assert.equal(await shouldRedirectToRelayNodes(status, "", async () => 200), false);
   assert.equal(await shouldRedirectToRelayNodes(status, "", async () => 503), false);

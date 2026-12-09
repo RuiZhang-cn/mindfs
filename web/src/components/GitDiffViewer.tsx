@@ -1,4 +1,6 @@
 import React from "react";
+import { useI18n } from "../i18n";
+import { isNativeShellRuntime } from "../services/runtime";
 import type { GitDiffPayload } from "../services/git";
 import { rootBadgeStyle } from "./rootBadgeStyle";
 import {
@@ -15,6 +17,7 @@ type GitDiffViewerProps = {
   sideBySide?: boolean;
   onPathClick?: (path: string) => void;
   onSessionClick?: (sessionKey: string) => void;
+  onOpenInIDEA?: (target: { root?: string; path: string; line?: number }) => Promise<void> | void;
   onSelectionChange?: (selection: {
     filePath: string;
     text?: string;
@@ -218,13 +221,16 @@ function normalizeRelatedSessions(raw: unknown): RelatedSession[] {
   });
 }
 
-export function GitDiffViewer({ diff, root, sideBySide = false, onPathClick, onSessionClick, onSelectionChange }: GitDiffViewerProps) {
+export function GitDiffViewer({ diff, root, sideBySide = false, onPathClick, onSessionClick, onOpenInIDEA, onSelectionChange }: GitDiffViewerProps) {
+  const { t } = useI18n();
   const lines = React.useMemo(() => buildDiffLines(diff.content), [diff.content]);
   const sideBySideRows = React.useMemo(() => buildSideBySideRows(lines), [lines]);
   const unifiedRows = React.useMemo(() => buildUnifiedRows(lines), [lines]);
   const relatedSessions = React.useMemo(() => normalizeRelatedSessions(diff.file_meta), [diff.file_meta]);
   const displayPath = diff.display_path || diff.path;
   const contentRootRef = React.useRef<HTMLDivElement | null>(null);
+  const selectedStartLineRef = React.useRef<number | undefined>(undefined);
+  const [openingInIDEA, setOpeningInIDEA] = React.useState(false);
   const [isMobile, setIsMobile] = React.useState(() => {
     if (typeof window === "undefined") return false;
     return window.innerWidth <= 768;
@@ -242,7 +248,12 @@ export function GitDiffViewer({ diff, root, sideBySide = false, onPathClick, onS
   }, []);
 
   React.useEffect(() => {
+    selectedStartLineRef.current = undefined;
+  }, [diff.path]);
+
+  React.useEffect(() => {
     const updateSelection = () => {
+      selectedStartLineRef.current = undefined;
       const rootNode = contentRootRef.current;
       if (!onSelectionChange || !rootNode) {
         return;
@@ -277,6 +288,7 @@ export function GitDiffViewer({ diff, root, sideBySide = false, onPathClick, onS
         .filter((value) => Number.isFinite(value));
       const startLine = lineNumbers.length > 0 ? Math.min(...lineNumbers) : undefined;
       const endLine = lineNumbers.length > 0 ? Math.max(...lineNumbers) : undefined;
+      selectedStartLineRef.current = startLine;
       onSelectionChange({
         filePath: diff.path,
         text,
@@ -374,6 +386,60 @@ export function GitDiffViewer({ diff, root, sideBySide = false, onPathClick, onS
             <span>{renderStatusLabel(diff.status)}</span>
             {renderLineStat(diff.additions, "+")}
             {renderLineStat(diff.deletions, "-")}
+            {onOpenInIDEA && !isNativeShellRuntime() && displayPath ? (
+              <button
+                type="button"
+                disabled={openingInIDEA}
+                onClick={async () => {
+                  if (openingInIDEA) return;
+                  setOpeningInIDEA(true);
+                  try {
+                    await onOpenInIDEA({
+                      root: root || undefined,
+                      path: displayPath,
+                      line: selectedStartLineRef.current,
+                    });
+                  } finally {
+                    setOpeningInIDEA(false);
+                  }
+                }}
+                aria-label={t("fileViewer.openInIDEA")}
+                title={t("fileViewer.openInIDEA")}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: "4px",
+                  height: "24px",
+                  padding: "0 8px",
+                  borderRadius: "6px",
+                  border: "1px solid var(--border-color)",
+                  background: "transparent",
+                  color: "var(--text-secondary)",
+                  fontSize: "11px",
+                  fontWeight: 500,
+                  cursor: openingInIDEA ? "wait" : "pointer",
+                  opacity: openingInIDEA ? 0.6 : 1,
+                  flexShrink: 0,
+                }}
+              >
+                <svg
+                  width="12"
+                  height="12"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+                  <polyline points="15 3 21 3 21 9" />
+                  <line x1="10" y1="14" x2="21" y2="3" />
+                </svg>
+                <span>IDEA</span>
+              </button>
+            ) : null}
           </div>
         </div>
       </header>

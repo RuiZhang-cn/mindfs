@@ -222,3 +222,61 @@ func (m *Manager) renameTitle(ctx context.Context, key, name string, expected *i
 	s.UpdatedAt = updatedAt
 	return s, nil
 }
+
+// BackfillLegacyNameIfUnrevised replaces an unrevised legacy fallback title
+// without changing name_revision or updated_at, and notifies title sync if bound.
+func (m *Manager) BackfillLegacyNameIfUnrevised(ctx context.Context, key, name string) (updated bool, retErr error) {
+	key = strings.TrimSpace(key)
+	name = strings.TrimSpace(name)
+	if key == "" || name == "" {
+		return false, nil
+	}
+	lock := m.titleLock(key)
+	lock.Lock()
+	var syncAgents []string
+	m.mu.Lock()
+	defer func() {
+		m.mu.Unlock()
+		lock.Unlock()
+		if retErr == nil && updated {
+			for _, agent := range syncAgents {
+				m.notifyTitleSync(ctx, key, agent)
+			}
+		}
+	}()
+	if m.db == nil && !m.hasExistingSessionMetaDBUnsafe() {
+		return false, nil
+	}
+	s, err := m.getSessionMetaUnsafe(key)
+	if err != nil {
+		if errors.Is(err, errSessionNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	if s.NameRevision != 0 || strings.TrimSpace(s.Name) == name {
+		return false, nil
+	}
+	result, err := m.db.ExecContext(ctx, `UPDATE sessions SET name = ? WHERE key = ? AND name_revision = 0`, name, key)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	if err != nil || n == 0 {
+		return false, err
+	}
+	if cached, ok := m.sessions[key]; ok && cached != nil {
+		cached.Name = name
+	}
+	bindings, err := m.listAgentBindingsUnsafe(key)
+	if err != nil {
+		return false, err
+	}
+	for _, binding := range bindings {
+		if agent := strings.TrimSpace(binding.Agent); agent != "" && strings.TrimSpace(binding.AgentSessionID) != "" {
+			syncAgents = append(syncAgents, agent)
+		}
+	}
+	updated = true
+	return true, nil
+}

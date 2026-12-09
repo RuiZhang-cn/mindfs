@@ -147,6 +147,18 @@ func (r RootInfo) ValidateRelativePath(relPath string) error {
 	return err
 }
 
+// NormalizeWindowsLeadingSlash strips a leading slash from paths like "/C:/foo"
+// (common in file:///C:/foo URLs) so Windows absolute paths resolve cleanly.
+func NormalizeWindowsLeadingSlash(path string) string {
+	if len(path) >= 3 && path[0] == '/' &&
+		((path[1] >= 'A' && path[1] <= 'Z') || (path[1] >= 'a' && path[1] <= 'z')) &&
+		path[2] == ':' &&
+		(len(path) == 3 || path[3] == '/' || path[3] == '\\') {
+		return path[1:]
+	}
+	return path
+}
+
 // NormalizePath returns a slash-style path relative to the root.
 // Input may be relative to root or an absolute path inside root.
 func (r RootInfo) NormalizePath(path string) (string, error) {
@@ -158,6 +170,7 @@ func (r RootInfo) NormalizePath(path string) (string, error) {
 		return "", err
 	}
 	path = strings.SplitN(path, "#", 2)[0]
+	path = NormalizeWindowsLeadingSlash(path)
 	if path == "" {
 		return "", errors.New("path required")
 	}

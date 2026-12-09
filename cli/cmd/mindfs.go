@@ -93,6 +93,7 @@ func main() {
 	configFlag := flag.String("config", "", "mindfs startup config file; command-line flags override file values")
 	agentConfigFlag := flag.String("agent-config", "", "extra agents.json file for customizable agent(ACP-protocol) and shell")
 	notifyScriptFlag := flag.String("notify-script", "", "executable script for notification events; receives JSON payload on stdin")
+	relayProxyFlag := flag.String("relay-proxy", "", "proxy URL for relay traffic only, e.g. http://127.0.0.1:10808 or socks5://127.0.0.1:1080; agents keep their own environment")
 	uiTitle := flag.String("title", "MindFS", "browser tab title for the web UI; useful to tell multiple instances apart (e.g. MindFS-TX)")
 	remove := flag.Bool("remove", false, "remove the managed directory")
 	groupCreate := flag.Bool("task-group-create", false, "create an orchestration group linked to a parent session")
@@ -122,7 +123,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, err.Error())
 		os.Exit(1)
 	}
-	applyStartupConfig(startupCfg, explicitFlags, addr, noRelayer, e2eeFlag, webPushFlag, foreground, bindRelay, tlsFlag, certFlag, keyFlag, agentConfigFlag, notifyScriptFlag)
+	applyStartupConfig(startupCfg, explicitFlags, addr, noRelayer, e2eeFlag, webPushFlag, foreground, bindRelay, tlsFlag, certFlag, keyFlag, agentConfigFlag, notifyScriptFlag, relayProxyFlag)
 	internalAutoStart := autoStartBoot || *internalAutoStartFlag
 	if internalAutoStart {
 		*foreground = true
@@ -294,6 +295,7 @@ func main() {
 				*keyFlag,
 				*agentConfigFlag,
 				*notifyScriptFlag,
+				*relayProxyFlag,
 			)
 			if _, err := configureAutoStart(logPath, autoArgs); err != nil {
 				fmt.Fprintf(os.Stderr, "mindfs autostart warning: %v\n", err)
@@ -411,6 +413,7 @@ func main() {
 			E2EEConfig:      e2eeResult.Config,
 			WebPushEnabled:  *webPushFlag,
 			NotifyScript:    *notifyScriptFlag,
+			RelayProxy:      *relayProxyFlag,
 			UITitle:         *uiTitle,
 			UseTLS:          *tlsFlag,
 			CertFile:        resolvedCert,
@@ -534,6 +537,7 @@ type startupConfig struct {
 	Key           *string `json:"key"`
 	AgentConfig   *string `json:"agent-config"`
 	NotifyScript  *string `json:"notify-script"`
+	RelayProxy    *string `json:"relay-proxy"`
 }
 
 func loadStartupConfig(path string) (startupConfig, error) {
@@ -574,6 +578,7 @@ func applyStartupConfig(
 	key *string,
 	agentConfig *string,
 	notifyScript *string,
+	relayProxy *string,
 ) {
 	if cfg.Addr != nil && !explicit["addr"] {
 		*addr = strings.TrimSpace(*cfg.Addr)
@@ -607,6 +612,9 @@ func applyStartupConfig(
 	}
 	if cfg.NotifyScript != nil && !explicit["notify-script"] {
 		*notifyScript = strings.TrimSpace(*cfg.NotifyScript)
+	}
+	if cfg.RelayProxy != nil && !explicit["relay-proxy"] {
+		*relayProxy = strings.TrimSpace(*cfg.RelayProxy)
 	}
 }
 

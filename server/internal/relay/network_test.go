@@ -222,6 +222,97 @@ func TestRelayNetworkProxy(t *testing.T) {
 	}
 }
 
+func TestRelayNetworkConfiguredProxy(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if websocket.IsWebSocketUpgrade(r) {
+			if conn, err := upgrader.Upgrade(w, r, nil); err == nil {
+				conn.Close()
+			}
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer target.Close()
+	targetAddr := strings.TrimPrefix(target.URL, "http://")
+	var proxied atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxied.Add(1)
+		if r.Method != http.MethodConnect {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		upstream, err := net.Dial("tcp", targetAddr)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		defer upstream.Close()
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+		go func() { io.Copy(upstream, conn); upstream.Close() }()
+		io.Copy(conn, upstream)
+	}))
+	defer proxy.Close()
+	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr == "relay.invalid:80" {
+			return nil, &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("i/o timeout")}
+		}
+		return (&net.Dialer{Timeout: time.Second}).DialContext(ctx, network, addr)
+	}
+	for _, protocol := range []string{"http", "ws"} {
+		t.Run(protocol, func(t *testing.T) {
+			network := &relayNetwork{}
+			proxyURL, err := parseRelayProxy(proxy.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			network.proxy.Store(proxyURL)
+			transport := network.transport()
+			transport.autoDirect.DialContext = dial
+			transport.system.DialContext = dial
+			defer transport.CloseIdleConnections()
+			before := proxied.Load()
+			if protocol == "http" {
+				resp, err := (&http.Client{Transport: transport, Timeout: 3 * time.Second}).Get("http://relay.invalid/")
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp.Body.Close()
+				if resp.StatusCode != http.StatusNoContent {
+					t.Fatalf("status = %d", resp.StatusCode)
+				}
+			} else {
+				dialer := websocket.Dialer{NetDialContext: dial, HandshakeTimeout: 3 * time.Second}
+				conn, _, err := network.dialWebSocket(context.Background(), "ws://relay.invalid/", nil, dialer)
+				if err != nil {
+					t.Fatal(err)
+				}
+				conn.Close()
+			}
+			if proxied.Load() == before || network.state.Load() != networkAutoProxy {
+				t.Fatal("failed direct dial did not fall back to the configured relay proxy")
+			}
+			loopback, err := http.NewRequest(http.MethodGet, "http://127.0.0.1:7331/", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := network.proxyFor(loopback); got != nil {
+				t.Fatalf("loopback relay endpoint proxied via %v", got)
+			}
+		})
+	}
+	for _, raw := range []string{"https://127.0.0.1:10808", "127.0.0.1:10808", "ftp://proxy"} {
+		if _, err := parseRelayProxy(raw); err == nil {
+			t.Errorf("parseRelayProxy(%q) accepted unsupported proxy", raw)
+		}
+	}
+}
+
 func TestSetConnectionModeReconnectsRelay(t *testing.T) {
 	testutil.IsolateUserDirs(t, t.TempDir())
 	connections := make(chan struct{}, 4)

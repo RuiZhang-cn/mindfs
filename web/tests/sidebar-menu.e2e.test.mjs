@@ -9,7 +9,14 @@ let server, browser;
 before(async () => {
   const candidates = process.platform === "darwin"
     ? ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"]
-    : ["/opt/google/chrome/chrome", "/usr/bin/chromium", "/usr/bin/google-chrome"];
+    : process.platform === "win32"
+      ? [
+          "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+          "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+          "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+          "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+        ]
+      : ["/opt/google/chrome/chrome", "/usr/bin/chromium", "/usr/bin/google-chrome"];
   let executablePath;
   for (const path of candidates) { try { await access(path); executablePath = path; break; } catch {} }
   assert.ok(executablePath, "Requires an installed Chromium browser");
@@ -47,7 +54,7 @@ for (const mobile of [false, true]) test(`sidebar categories preserve settings a
   try {
     await page.goto(`${server.resolvedUrls.local[0]}tests/sidebar-menu.html`);
     await openMenu();
-    assert.deepEqual(await firstLabels(menu()), ["添加项目", "项目与文件", "Agent 管理", "会话与输入", "界面显示", "连接与通知", "配置导出与导入", "使用引导"]);
+    assert.deepEqual(await firstLabels(menu()), ["添加项目", "项目与文件", "Agent 管理", "会话与输入", "界面显示", "连接与通知", "配置导出与导入", "使用引导", "重启 MindFS"]);
     assert.equal(await menu().getByRole("button", { expanded: true }).count(), 0);
 
     await openCategory("项目与文件");
@@ -119,6 +126,14 @@ for (const mobile of [false, true]) test(`sidebar categories preserve settings a
     await openMenu();
     await menu().getByRole("button", { name: "使用引导", exact: true }).click();
     assert.equal(await page.getByTestId("action").textContent(), "guide");
+    await openMenu();
+    let restartConfirmMessage = "";
+    page.once("dialog", async dialog => {
+      restartConfirmMessage = dialog.message();
+      await dialog.dismiss();
+    });
+    await menu().getByRole("button", { name: "重启 MindFS", exact: true }).click();
+    assert.match(restartConfirmMessage, /确定要重启 MindFS 吗/);
     await page.evaluate(() => localStorage.setItem("mindfs-locale", "en-US"));
     await page.reload();
     await openMenu();
@@ -127,6 +142,7 @@ for (const mobile of [false, true]) test(`sidebar categories preserve settings a
       await englishMenu.getByRole("button", { name, exact: true }).click();
       assert.equal(await englishMenu.evaluate(node => node.scrollWidth <= node.clientWidth), true, `${name} should fit the menu width`);
     }
+    assert.equal(await page.getByRole("group", { name: "Sidebar menu", exact: true }).getByRole("button", { name: "Restart MindFS", exact: true }).count(), 1);
     assert.deepEqual(errors, []);
   } finally { await page.close(); }
 });

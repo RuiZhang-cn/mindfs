@@ -1,4 +1,4 @@
-import React, { memo } from "react";
+import { memo } from "react";
 
 export const BinaryViewer = memo(function BinaryViewer() {
   return (

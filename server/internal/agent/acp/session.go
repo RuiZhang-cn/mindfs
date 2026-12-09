@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"math"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"mindfs/server/internal/agent/logs"
 	types "mindfs/server/internal/agent/types"
@@ -389,6 +391,13 @@ func (s *session) CancelCurrentTurn() error {
 	return s.proc.CancelCurrentTurn(s.sessionKey)
 }
 
+func (s *session) SteerMessage(ctx context.Context, content string) (bool, error) {
+	if s == nil || s.proc == nil {
+		return false, nil
+	}
+	return s.proc.SteerMessage(ctx, s.sessionKey, content)
+}
+
 func (s *session) OnUpdate(onUpdate func(types.Event)) {
 	s.proc.SetOnUpdate(s.sessionKey, func(update SessionUpdate) {
 		s.logRawToolUpdate(update)
@@ -484,22 +493,20 @@ func convertEvent(update SessionUpdate) types.Event {
 			if isACPTodoTool(raw.ToolCall.Title, string(raw.ToolCall.Kind), raw.ToolCall.RawInput, raw.ToolCall.RawOutput) {
 				return types.Event{}
 			}
-			locations := make([]types.ToolCallLocation, 0, len(raw.ToolCall.Locations))
-			for _, loc := range raw.ToolCall.Locations {
-				locations = append(locations, types.ToolCallLocation{Path: loc.Path, Line: loc.Line})
-			}
-			status := "running"
-			if raw.ToolCall.Status != "" {
-				status = string(raw.ToolCall.Status)
-			}
+			locations := convertACPLocations(raw.ToolCall.Locations)
+			status := normalizeACPToolStatus(raw.ToolCall.Status, "running")
 			kind := types.ToolKind(raw.ToolCall.Kind)
+			content := convertToolCallContent(raw.ToolCall.Content)
+			meta := extractACPToolMeta(kind, status, raw.ToolCall.RawInput, raw.ToolCall.RawOutput, len(content) > 0)
+			title := resolveACPToolCallTitle(kind, raw.ToolCall.Title, meta)
 			ev.Data = types.ToolCall{
 				CallID:    string(raw.ToolCall.ToolCallId),
-				Title:     raw.ToolCall.Title,
+				Title:     title,
 				Status:    status,
 				Kind:      kind,
-				Content:   convertToolCallContent(raw.ToolCall.Content),
+				Content:   content,
 				Locations: locations,
+				Meta:      meta,
 			}
 		} else {
 			logUnhandledConvertEvent(update, "tool_call")
@@ -517,25 +524,26 @@ func convertEvent(update SessionUpdate) types.Event {
 			if isACPTodoTool(name, rawKind, raw.ToolCallUpdate.RawInput, raw.ToolCallUpdate.RawOutput) {
 				return types.Event{}
 			}
-			status := "complete"
-			if raw.ToolCallUpdate.Status != nil && *raw.ToolCallUpdate.Status == acpsdk.ToolCallStatusFailed {
-				status = "failed"
+			status := ""
+			if raw.ToolCallUpdate.Status != nil {
+				status = normalizeACPToolStatus(*raw.ToolCallUpdate.Status, "")
 			}
 			kind := types.ToolKind("")
 			if raw.ToolCallUpdate.Kind != nil {
 				kind = types.ToolKind(*raw.ToolCallUpdate.Kind)
 			}
-			locations := make([]types.ToolCallLocation, 0, len(raw.ToolCallUpdate.Locations))
-			for _, loc := range raw.ToolCallUpdate.Locations {
-				locations = append(locations, types.ToolCallLocation{Path: loc.Path, Line: loc.Line})
-			}
+			locations := convertACPLocations(raw.ToolCallUpdate.Locations)
+			content := convertToolCallContent(raw.ToolCallUpdate.Content)
+			meta := extractACPToolMeta(kind, status, raw.ToolCallUpdate.RawInput, raw.ToolCallUpdate.RawOutput, len(content) > 0)
+			title := resolveACPToolCallTitle(kind, name, meta)
 			ev.Data = types.ToolCall{
 				CallID:    string(raw.ToolCallUpdate.ToolCallId),
-				Title:     name,
+				Title:     title,
 				Status:    status,
 				Kind:      kind,
-				Content:   convertToolCallContent(raw.ToolCallUpdate.Content),
+				Content:   content,
 				Locations: locations,
+				Meta:      meta,
 			}
 		} else {
 			logUnhandledConvertEvent(update, "tool_call_update")
@@ -706,7 +714,7 @@ func convertToolCallContent(items []acpsdk.ToolCallContent) []types.ToolCallCont
 		if item.Diff != nil {
 			out = append(out, types.ToolCallContentItem{
 				Type:    "diff",
-				Path:    item.Diff.Path,
+				Path:    cleanACPPath(item.Diff.Path),
 				OldText: item.Diff.OldText,
 				NewText: item.Diff.NewText,
 			})
@@ -714,4 +722,319 @@ func convertToolCallContent(items []acpsdk.ToolCallContent) []types.ToolCallCont
 		}
 	}
 	return out
+}
+
+const (
+	maxACPRawInputMetaBytes  = 8 * 1024
+	maxACPRawOutputMetaBytes = 32 * 1024
+	maxACPErrorMetaBytes     = 1024
+)
+
+func normalizeACPToolStatus(status acpsdk.ToolCallStatus, emptyDefault string) string {
+	switch status {
+	case acpsdk.ToolCallStatusCompleted:
+		return "complete"
+	case acpsdk.ToolCallStatusFailed:
+		return "failed"
+	case acpsdk.ToolCallStatusInProgress:
+		return "in_progress"
+	case acpsdk.ToolCallStatusPending:
+		return "pending"
+	case "":
+		return emptyDefault
+	default:
+		return string(status)
+	}
+}
+
+func cleanACPPath(path string) string {
+	trimmed := strings.TrimSpace(path)
+	if len(trimmed) >= 4 && trimmed[0] == '/' && isASCIILetter(trimmed[1]) && trimmed[2] == ':' && (trimmed[3] == '/' || trimmed[3] == '\\') {
+		return trimmed[1:]
+	}
+	return path
+}
+
+func isASCIILetter(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+func convertACPLocations(items []acpsdk.ToolCallLocation) []types.ToolCallLocation {
+	if len(items) == 0 {
+		return nil
+	}
+	locations := make([]types.ToolCallLocation, 0, len(items))
+	for _, loc := range items {
+		locations = append(locations, types.ToolCallLocation{
+			Path: cleanACPPath(loc.Path),
+			Line: loc.Line,
+		})
+	}
+	return locations
+}
+
+func resolveACPToolCallTitle(kind types.ToolKind, rawTitle string, meta map[string]any) string {
+	if kind != types.ToolKindExecute || len(meta) == 0 {
+		return rawTitle
+	}
+	desc, _ := meta["description"].(string)
+	desc = strings.TrimSpace(desc)
+	if desc == "" {
+		return rawTitle
+	}
+	trimmedTitle := strings.TrimSpace(rawTitle)
+	if trimmedTitle == "" {
+		return desc
+	}
+	cmd, _ := meta["command"].(string)
+	cmd = strings.TrimSpace(cmd)
+	if cmd == "" {
+		return rawTitle
+	}
+	normalizedTitle := strings.TrimSpace(strings.TrimPrefix(trimmedTitle, "$"))
+	normalizedCmd := strings.TrimSpace(strings.TrimPrefix(cmd, "$"))
+	if trimmedTitle == cmd || normalizedTitle == normalizedCmd {
+		return desc
+	}
+	return rawTitle
+}
+
+func extractACPToolMeta(kind types.ToolKind, status string, rawInput, rawOutput any, hasContent bool) map[string]any {
+	meta := make(map[string]any)
+	extractACPRawInputMeta(meta, rawInput)
+	extractACPRawOutputMeta(meta, kind, status, rawOutput, hasContent)
+	if len(meta) == 0 {
+		return nil
+	}
+	return meta
+}
+
+func extractACPRawInputMeta(meta map[string]any, rawInput any) {
+	if rawInput == nil {
+		return
+	}
+	normalized := normalizeACPValue(rawInput)
+	switch v := normalized.(type) {
+	case map[string]any:
+		if len(v) == 0 {
+			return
+		}
+		if cmd := acpFirstStringField(v, "CommandLine", "command", "cmd"); cmd != "" {
+			meta["command"] = cmd
+		}
+		if desc := acpFirstStringField(v, "toolSummary", "Description", "description", "intent"); desc != "" {
+			meta["description"] = desc
+		}
+		if fp := acpFirstStringField(v, "Path", "AbsolutePath", "TargetFile", "file_path", "filePath", "path"); fp != "" {
+			meta["filePath"] = cleanACPPath(fp)
+		}
+		if startLine, ok := acpFirstPositiveIntField(v, "StartLine", "startLine", "start_line", "offset"); ok {
+			meta["startLine"] = startLine
+		}
+		if endLine, ok := acpFirstPositiveIntField(v, "EndLine", "endLine", "end_line", "limit"); ok {
+			meta["endLine"] = endLine
+		}
+		if pattern := acpFirstStringField(v, "Pattern", "pattern"); pattern != "" {
+			meta["pattern"] = pattern
+		}
+		if query := acpFirstStringField(v, "Query", "query"); query != "" {
+			meta["query"] = query
+		}
+		if steps := acpExtractStepsMeta(v); len(steps) > 0 {
+			meta["steps"] = steps
+		}
+		if serialized := serializeACPMetaValue(v, maxACPRawInputMetaBytes); serialized != "" && serialized != "{}" {
+			meta["input"] = serialized
+		}
+	case string:
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			meta["input"] = truncateACPUTF8(trimmed, maxACPRawInputMetaBytes)
+		}
+	default:
+		if serialized := serializeACPMetaValue(v, maxACPRawInputMetaBytes); serialized != "" && serialized != "{}" && serialized != "null" {
+			meta["input"] = serialized
+		}
+	}
+}
+
+func extractACPRawOutputMeta(meta map[string]any, _ types.ToolKind, status string, rawOutput any, hasContent bool) {
+	if rawOutput == nil {
+		return
+	}
+	normalized := normalizeACPValue(rawOutput)
+	failed := strings.EqualFold(status, "failed") || strings.EqualFold(status, "error")
+
+	if m, ok := normalized.(map[string]any); ok {
+		if errText := acpExtractErrorText(m, failed); errText != "" {
+			meta["error"] = truncateACPUTF8(errText, maxACPErrorMetaBytes)
+		}
+		if hasContent || len(m) == 0 {
+			return
+		}
+		if msg := acpFirstStringField(m, "output", "stdout", "text", "content", "error", "errorMessage", "err", "message"); msg != "" {
+			meta["output"] = truncateACPUTF8(msg, maxACPRawOutputMetaBytes)
+			return
+		}
+		if serialized := serializeACPMetaValue(m, maxACPRawOutputMetaBytes); serialized != "" && serialized != "{}" {
+			meta["output"] = serialized
+		}
+		return
+	}
+
+	if hasContent {
+		return
+	}
+	switch v := normalized.(type) {
+	case string:
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			if failed && meta["error"] == nil {
+				meta["error"] = truncateACPUTF8(trimmed, maxACPErrorMetaBytes)
+			}
+			meta["output"] = truncateACPUTF8(trimmed, maxACPRawOutputMetaBytes)
+		}
+	default:
+		if serialized := serializeACPMetaValue(v, maxACPRawOutputMetaBytes); serialized != "" && serialized != "{}" && serialized != "null" {
+			if failed && meta["error"] == nil {
+				meta["error"] = truncateACPUTF8(serialized, maxACPErrorMetaBytes)
+			}
+			meta["output"] = serialized
+		}
+	}
+}
+
+func acpExtractErrorText(m map[string]any, failed bool) string {
+	for _, key := range []string{"error", "errorMessage", "err"} {
+		if raw, exists := m[key]; exists && raw != nil {
+			if text := acpValueAsText(raw); text != "" {
+				return text
+			}
+		}
+	}
+	if failed {
+		if raw, exists := m["message"]; exists && raw != nil {
+			if text := acpValueAsText(raw); text != "" {
+				return text
+			}
+		}
+	}
+	return ""
+}
+
+func acpValueAsText(v any) string {
+	switch val := v.(type) {
+	case string:
+		return strings.TrimSpace(val)
+	case map[string]any:
+		if msg := acpFirstStringField(val, "message", "error", "detail"); msg != "" {
+			return msg
+		}
+		if b, err := json.Marshal(val); err == nil {
+			return strings.TrimSpace(string(b))
+		}
+	default:
+		if b, err := json.Marshal(val); err == nil {
+			s := strings.TrimSpace(string(b))
+			if s != "null" && s != `""` {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+func acpExtractStepsMeta(m map[string]any) []map[string]string {
+	rawSteps, ok := m["steps"].([]any)
+	if !ok || len(rawSteps) == 0 {
+		return nil
+	}
+	const maxSteps = 32
+	steps := make([]map[string]string, 0, min(len(rawSteps), maxSteps))
+	for _, rawStep := range rawSteps {
+		if len(steps) >= maxSteps {
+			break
+		}
+		item, ok := rawStep.(map[string]any)
+		if !ok {
+			continue
+		}
+		title := acpFirstStringField(item, "title", "content")
+		if title == "" {
+			continue
+		}
+		status := strings.ToLower(strings.TrimSpace(acpFirstStringField(item, "status")))
+		if status == "" {
+			status = "pending"
+		}
+		steps = append(steps, map[string]string{
+			"title":  title,
+			"status": status,
+		})
+	}
+	return steps
+}
+
+func acpFirstStringField(m map[string]any, keys ...string) string {
+	for _, key := range keys {
+		raw, ok := m[key]
+		if !ok || raw == nil {
+			continue
+		}
+		if s, ok := raw.(string); ok {
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return ""
+}
+
+func acpFirstPositiveIntField(m map[string]any, keys ...string) (int, bool) {
+	for _, key := range keys {
+		raw, ok := m[key]
+		if !ok || raw == nil {
+			continue
+		}
+		switch n := raw.(type) {
+		case int:
+			if n > 0 {
+				return n, true
+			}
+		case int64:
+			if n > 0 {
+				return int(n), true
+			}
+		case float64:
+			if !math.IsNaN(n) && !math.IsInf(n, 0) && n >= 1 && n == math.Trunc(n) {
+				return int(n), true
+			}
+		case json.Number:
+			if parsed, err := n.Int64(); err == nil && parsed > 0 {
+				return int(parsed), true
+			}
+		}
+	}
+	return 0, false
+}
+
+func serializeACPMetaValue(v any, maxBytes int) string {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return ""
+	}
+	return truncateACPUTF8(string(raw), maxBytes)
+}
+
+func truncateACPUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	const marker = "\n...(truncated)"
+	limit := maxBytes
+	if limit > len(marker) {
+		limit -= len(marker)
+	}
+	for limit > 0 && !utf8.RuneStart(s[limit]) {
+		limit--
+	}
+	return s[:limit] + marker
 }

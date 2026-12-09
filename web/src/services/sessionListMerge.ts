@@ -2,6 +2,7 @@ export type PinAwareSessionItem = {
   key?: string;
   session_key?: string;
   root_id?: string;
+  name?: string;
   updated_at?: string;
   pinned_at?: string | null;
 };
@@ -33,6 +34,35 @@ export function mergeSessionItems<T extends PinAwareSessionItem>(
     byKey.set(key, { ...(byKey.get(key) || ({} as T)), ...item });
   }
   return Array.from(byKey.values()).sort(compareSessionItems);
+}
+
+export function promotePendingSessionInList<T extends PinAwareSessionItem>(
+  items: T[],
+  pendingKey: string,
+  realKey: string,
+  promoted: Partial<T>,
+  fallbackName?: string,
+): T[] {
+  const existingPending = items.find((item) => sessionKey(item) === pendingKey);
+  if (!existingPending) {
+    return items;
+  }
+  const existingReal = items.find((item) => sessionKey(item) === realKey);
+  const withoutPending = items.filter((item) => sessionKey(item) !== pendingKey);
+  const resolvedName =
+    (typeof promoted.name === "string" && promoted.name.trim() ? promoted.name : "") ||
+    (typeof existingReal?.name === "string" && existingReal.name.trim() ? existingReal.name : "") ||
+    (typeof fallbackName === "string" && fallbackName.trim() ? fallbackName : "") ||
+    (typeof existingPending.name === "string" ? existingPending.name : "");
+  const merged = {
+    ...existingPending,
+    ...(existingReal || ({} as T)),
+    ...promoted,
+    key: realKey,
+    session_key: realKey,
+    ...(resolvedName ? { name: resolvedName } : {}),
+  } as T;
+  return mergeSessionItems(withoutPending, [merged]);
 }
 
 export function applyPinnedSnapshotToSessions<T extends PinAwareSessionItem>(

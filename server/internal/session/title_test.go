@@ -567,3 +567,98 @@ func TestHistoryInvalidationClearsNativeCwdEvenWhenNativeIDIsReused(t *testing.T
 		t.Fatalf("invalidated binding = %+v, %v", binding, err)
 	}
 }
+
+func TestAttachParentIfTopLevelPreservesUpdatedAtAndRejectsCycles(t *testing.T) {
+	ctx := context.Background()
+	m := NewManager(rootfs.NewRootInfo("attach", "attach", t.TempDir()))
+	t.Cleanup(func() { _ = m.Shutdown() })
+	parent, err := m.Create(ctx, CreateInput{Type: TypeChat, Name: "Parent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := m.Create(ctx, CreateInput{Type: TypeChat, Name: "Child"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	origUpdatedAt := child.UpdatedAt
+
+	// Attaching to a missing parent is a safe no-op.
+	if attached, err := m.AttachParentIfTopLevel(ctx, child.Key, "missing-parent"); err != nil || attached {
+		t.Fatalf("missing parent attached = %v, %v", attached, err)
+	}
+	// Self-attach is rejected.
+	if attached, err := m.AttachParentIfTopLevel(ctx, child.Key, child.Key); err != nil || attached {
+		t.Fatalf("self-attach = %v, %v", attached, err)
+	}
+	// Valid attach succeeds without bumping updated_at.
+	if attached, err := m.AttachParentIfTopLevel(ctx, child.Key, parent.Key); err != nil || !attached {
+		t.Fatalf("attach failed = %v, %v", attached, err)
+	}
+	loaded, err := m.Get(ctx, child.Key, 0)
+	if err != nil || loaded.ParentSessionKey != parent.Key || !loaded.UpdatedAt.Equal(origUpdatedAt) {
+		t.Fatalf("loaded after attach = %+v, orig=%v, err=%v", loaded, origUpdatedAt, err)
+	}
+	// Cycle prevention: parent cannot attach beneath its child.
+	if attached, err := m.AttachParentIfTopLevel(ctx, parent.Key, child.Key); err != nil || attached {
+		t.Fatalf("cycle attach succeeded = %v, %v", attached, err)
+	}
+	// Already parented session cannot be reparented, and detached child stays detached if never re-run.
+	other, err := m.Create(ctx, CreateInput{Type: TypeChat, Name: "Other"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if attached, err := m.AttachParentIfTopLevel(ctx, child.Key, other.Key); err != nil || attached {
+		t.Fatalf("reparented non-top-level child = %v, %v", attached, err)
+	}
+}
+
+func TestBackfillLegacyNameIfUnrevisedHonorsRevisionAndSyncs(t *testing.T) {
+	ctx := context.Background()
+	m := NewManager(rootfs.NewRootInfo("backfill-name", "backfill-name", t.TempDir()))
+	t.Cleanup(func() { _ = m.Shutdown() })
+
+	unrevised, err := m.Create(ctx, CreateInput{Type: TypeChat, Agent: "omp", Name: "Template / #1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	revised, err := m.Create(ctx, CreateInput{Type: TypeChat, Agent: "omp", Name: "Template / #2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.UpsertAgentBinding(ctx, AgentBinding{SessionKey: unrevised.Key, Agent: "omp", AgentSessionID: "omp-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Rename(ctx, revised.Key, "Manual name"); err != nil {
+		t.Fatal(err)
+	}
+	var synced []string
+	m.SetTitleSync(func(_ context.Context, key, agent string) {
+		synced = append(synced, agent+":"+key)
+	})
+
+	origUpdatedAt := unrevised.UpdatedAt
+	ok, err := m.BackfillLegacyNameIfUnrevised(ctx, unrevised.Key, "修复登录接口")
+	if err != nil || !ok {
+		t.Fatalf("backfill unrevised = %v, %v", ok, err)
+	}
+	if len(synced) != 1 || synced[0] != "omp:"+unrevised.Key {
+		t.Fatalf("sync notifications = %v", synced)
+	}
+	meta, err := m.GetTitleMetadata(ctx, unrevised.Key)
+	if err != nil || meta.Name != "修复登录接口" || meta.NameRevision != 0 {
+		t.Fatalf("meta after backfill = %+v, err=%v", meta, err)
+	}
+	loaded, err := m.Get(ctx, unrevised.Key, 0)
+	if err != nil || loaded.Name != "修复登录接口" || !loaded.UpdatedAt.Equal(origUpdatedAt) {
+		t.Fatalf("loaded after backfill = %+v, orig=%v, err=%v", loaded, origUpdatedAt, err)
+	}
+
+	ok, err = m.BackfillLegacyNameIfUnrevised(ctx, revised.Key, "Should not overwrite")
+	if err != nil || ok {
+		t.Fatalf("backfill revised = %v, %v", ok, err)
+	}
+	meta, err = m.GetTitleMetadata(ctx, revised.Key)
+	if err != nil || meta.Name != "Manual name" {
+		t.Fatalf("revised name overwritten = %+v, err=%v", meta, err)
+	}
+}

@@ -28,6 +28,7 @@ import (
 	"mindfs/server/internal/agent"
 	agenttypes "mindfs/server/internal/agent/types"
 	"mindfs/server/internal/api/usecase"
+	"mindfs/server/internal/clipboard"
 	"mindfs/server/internal/commandexec"
 	"mindfs/server/internal/e2ee"
 	"mindfs/server/internal/fs"
@@ -42,12 +43,13 @@ import (
 
 // HTTPHandler provides REST endpoints for health, tree, file, and action.
 type HTTPHandler struct {
-	AppContext     *AppContext
-	StaticDir      string
-	Version        string
-	LocalCLIToken  string
-	pairingLimiter pairingLimiter
-	UITitle        string
+	AppContext      *AppContext
+	StaticDir       string
+	Version         string
+	LocalCLIToken   string
+	pairingLimiter  pairingLimiter
+	UITitle         string
+	ClipboardReader func(context.Context) ([]clipboard.File, error)
 }
 
 type protectedResponseWriter struct {
@@ -246,6 +248,9 @@ func isLocalCLIPath(r *http.Request) bool {
 		return false
 	}
 	if r.Method == http.MethodPost {
+		if r.URL.Path == "/api/sessions/steer/claim" {
+			return true
+		}
 		parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/"), "/")
 		if len(parts) == 4 && parts[0] == "api" && parts[1] == "sessions" && parts[2] != "" && parts[3] == "messages" {
 			return true
@@ -314,6 +319,7 @@ func (h *HTTPHandler) Routes() http.Handler {
 	r.Put("/api/file", h.protectedEndpoint(h.handleFileSave))
 	r.Post("/api/file", h.protectedEndpoint(h.handleFileCreate))
 	r.Post("/api/file/operation", h.protectedEndpoint(h.handleFileOperation))
+	r.Post("/api/file/open-in-idea", h.protectedEndpoint(h.handleOpenInIDEA))
 	r.Get("/api/git/status", h.protectedEndpoint(h.handleGitStatus))
 	r.Get("/api/git/diff", h.protectedEndpoint(h.handleGitDiff))
 	r.Get("/api/git/history", h.protectedEndpoint(h.handleGitHistory))
@@ -332,6 +338,7 @@ func (h *HTTPHandler) Routes() http.Handler {
 	r.Post("/api/git/worktrees", h.protectedEndpoint(h.handleGitWorktreeCreate))
 	r.Delete("/api/git/worktrees", h.protectedEndpoint(h.handleGitWorktreeRemove))
 	r.Post("/api/upload", h.handleUpload)
+	r.Post("/api/clipboard/files", h.handleClipboardFiles)
 	r.Get("/api/candidates", h.protectedEndpoint(h.handleCandidates))
 	r.Post("/api/prompts", h.protectedEndpoint(h.handlePromptSave))
 	r.Delete("/api/prompts", h.protectedEndpoint(h.handlePromptDelete))
@@ -340,6 +347,17 @@ func (h *HTTPHandler) Routes() http.Handler {
 	r.Post("/api/config/export", h.protectedEndpoint(h.handleConfigExport))
 	r.Post("/api/config/import", h.protectedEndpoint(h.handleConfigImport))
 	r.Put("/api/preferences/model-pins", h.protectedEndpoint(h.handleModelPinsPut))
+	r.Get("/api/llm-usage/overview", h.protectedEndpoint(h.handleLLMUsageOverview))
+	r.Get("/api/llm-usage/compaction", h.protectedEndpoint(h.handleLLMUsageCompaction))
+	r.Get("/api/llm-usage/sessions", h.protectedEndpoint(h.handleLLMUsageSessions))
+	r.Get("/api/llm-usage/agy-quota", h.protectedEndpoint(h.handleLLMUsageAgyQuota))
+	r.Post("/api/llm-usage/agy-quota/refresh", h.protectedEndpoint(h.handleLLMUsageAgyQuotaRefresh))
+	r.Get("/api/llm-usage/claude-quota", h.protectedEndpoint(h.handleLLMUsageClaudeQuota))
+	r.Post("/api/llm-usage/claude-quota/refresh", h.protectedEndpoint(h.handleLLMUsageClaudeQuotaRefresh))
+	r.Get("/api/llm-usage/requests", h.protectedEndpoint(h.handleLLMUsageRequests))
+	r.Get("/api/llm-usage/requests/{id}", h.protectedEndpoint(h.handleLLMUsageRequest))
+	r.Post("/api/llm-usage/refresh", h.protectedEndpoint(h.handleLLMUsageRefresh))
+	r.Get("/api/llm-usage/meta", h.protectedEndpoint(h.handleLLMUsageMeta))
 	r.Get("/api/nodes", h.protectedEndpoint(h.handleLauncherNodes))
 	r.Put("/api/nodes", h.protectedEndpoint(h.handleLauncherNodes))
 	r.Put("/api/preferences/session-naming", h.protectedEndpoint(h.handleSessionNamingPreferencePut))
@@ -364,6 +382,7 @@ func (h *HTTPHandler) Routes() http.Handler {
 	r.Get("/api/sessions/{key}", h.protectedEndpoint(h.handleSessionGet))
 	r.Get("/api/sessions/{key}/log-path", h.protectedEndpoint(h.handleSessionLogPathGet))
 	r.Post("/api/sessions/{key}/messages", h.protectedEndpoint(h.handleSessionUserMessage))
+	r.Post("/api/sessions/steer/claim", h.protectedEndpoint(h.handleSessionSteerClaim))
 	r.Get("/api/sessions/{key}/related-files", h.protectedEndpoint(h.handleSessionRelatedFilesGet))
 	r.Post("/api/sessions/{key}/pin", h.protectedEndpoint(h.handleSessionPin))
 	r.Post("/api/sessions/{key}/rename", h.protectedEndpoint(h.handleSessionRename))
@@ -421,6 +440,7 @@ func (h *HTTPHandler) Routes() http.Handler {
 	r.Post("/api/e2ee/open", h.handleE2EEOpen)
 	r.Get("/api/app/update", h.protectedEndpoint(h.handleAppUpdateGet))
 	r.Post("/api/app/update", h.protectedEndpoint(h.handleAppUpdatePost))
+	r.Post("/api/app/restart", h.protectedEndpoint(h.handleAppRestartPost))
 	r.Post("/api/imports/github", h.protectedEndpoint(h.handleGitHubImportStart))
 	r.Get("/api/web-push/status", h.protectedEndpoint(h.handleWebPushStatus))
 	r.Post("/api/web-push/subscriptions", h.protectedEndpoint(h.handleWebPushSubscriptionSave))
@@ -1528,6 +1548,18 @@ func (h *HTTPHandler) handleAppUpdatePost(w http.ResponseWriter, r *http.Request
 		return
 	}
 	respondJSON(w, http.StatusOK, h.AppContext.GetUpdateService().GetStatus())
+}
+
+func (h *HTTPHandler) handleAppRestartPost(w http.ResponseWriter, _ *http.Request) {
+	if h.AppContext == nil || h.AppContext.GetUpdateService() == nil {
+		respondError(w, http.StatusServiceUnavailable, errInvalidRequest("restart service not configured"))
+		return
+	}
+	if err := h.AppContext.GetUpdateService().Restart(); err != nil {
+		respondError(w, http.StatusInternalServerError, errInvalidRequest(err.Error()))
+		return
+	}
+	respondJSON(w, http.StatusAccepted, map[string]any{"restarting": true})
 }
 
 func (h *HTTPHandler) handleLocalDirs(w http.ResponseWriter, r *http.Request) {

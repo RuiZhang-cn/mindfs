@@ -571,7 +571,7 @@ func (m *Manager) AddExchangeAux(_ context.Context, sessionKey string, aux Excha
 	if aux.Seq <= 0 {
 		return errors.New("aux seq required")
 	}
-	if aux.ToolCall == nil && strings.TrimSpace(aux.Thought) == "" && aux.Todo == nil && aux.Plan == nil && aux.Compact == nil {
+	if aux.ToolCall == nil && strings.TrimSpace(aux.Thought) == "" && aux.Todo == nil && aux.Plan == nil && aux.Compact == nil && (aux.Steer == nil || strings.TrimSpace(aux.Steer.Content) == "") {
 		return errors.New("aux content required")
 	}
 	m.mu.Lock()
@@ -898,6 +898,99 @@ func (m *Manager) HasAgentBinding(ctx context.Context, agent, agentSessionID str
 	return binding != nil, nil
 }
 
+// SessionBindingInfo describes a MindFS session paired with one external agent binding.
+type SessionBindingInfo struct {
+	SessionKey       string
+	SessionName      string
+	ParentSessionKey string
+	TaskID           string
+	Agent            string
+	AgentSessionID   string
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
+}
+
+const listSessionBindingsSQL = `
+SELECT b.session_key, s.name, s.parent_session_key, s.task_id, b.agent, b.agent_session_id, s.created_at, s.updated_at
+FROM session_agent_bindings b
+JOIN sessions s ON s.key = b.session_key
+WHERE b.agent_session_id <> ''`
+
+// ListSessionBindings returns all non-empty agent bindings joined with session metadata.
+// It returns nil without creating a database when no session database exists yet for the root.
+func (m *Manager) ListSessionBindings(ctx context.Context) ([]SessionBindingInfo, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.db == nil && !m.hasExistingSessionMetaDBUnsafe() {
+		return nil, nil
+	}
+	db, err := m.ensureSessionMetaDBUnsafe()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx, listSessionBindingsSQL)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var items []SessionBindingInfo
+	for rows.Next() {
+		var (
+			item         SessionBindingInfo
+			createdAtRaw string
+			updatedAtRaw string
+		)
+		if err := rows.Scan(
+			&item.SessionKey,
+			&item.SessionName,
+			&item.ParentSessionKey,
+			&item.TaskID,
+			&item.Agent,
+			&item.AgentSessionID,
+			&createdAtRaw,
+			&updatedAtRaw,
+		); err != nil {
+			return nil, err
+		}
+		if parsed, err := time.Parse(time.RFC3339Nano, createdAtRaw); err == nil {
+			item.CreatedAt = parsed
+		}
+		if parsed, err := time.Parse(time.RFC3339Nano, updatedAtRaw); err == nil {
+			item.UpdatedAt = parsed
+		} else {
+			item.UpdatedAt = item.CreatedAt
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+func (m *Manager) hasExistingSessionMetaDBUnsafe() bool {
+	metaDir := strings.TrimSpace(m.root.MetaDir())
+	if metaDir == "" {
+		return false
+	}
+	legacyDBFile := filepath.Join(metaDir, filepath.FromSlash(sessionDBPath))
+	if linkedDBFile, ok, err := readSessionDBLink(legacyDBFile + sessionDBLinkExt); err == nil && ok {
+		if _, err := os.Stat(linkedDBFile); err == nil {
+			return true
+		}
+	}
+	if _, err := os.Stat(legacyDBFile); err == nil {
+		return true
+	}
+	if fallbackDBFile, err := userDataSessionDBFile(m.root.ID); err == nil && fallbackDBFile != "" {
+		if _, err := os.Stat(fallbackDBFile); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Manager) listAgentBindingsUnsafe(sessionKey string) ([]AgentBinding, error) {
 	db, err := m.ensureSessionMetaDBUnsafe()
 	if err != nil {
@@ -957,6 +1050,20 @@ func (m *Manager) Close(ctx context.Context, key string) (*Session, error) {
 	return m.closeSessionUnsafe(key)
 }
 
+func (m *Manager) CloseDB() error {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.db == nil {
+		return nil
+	}
+	err := m.db.Close()
+	m.db = nil
+	return err
+}
+
 func (m *Manager) Delete(_ context.Context, key string) error {
 	lock := m.titleLock(key)
 	lock.Lock()
@@ -1011,6 +1118,63 @@ func (m *Manager) Detach(_ context.Context, key string) (*Session, error) {
 	}
 	*current = next
 	return current, nil
+}
+
+// AttachParentIfTopLevel attaches an existing top-level session to parentKey
+// without modifying updated_at so historical list ordering remains intact.
+func (m *Manager) AttachParentIfTopLevel(ctx context.Context, key, parentKey string) (bool, error) {
+	key = strings.TrimSpace(key)
+	parentKey = strings.TrimSpace(parentKey)
+	if key == "" || parentKey == "" || key == parentKey {
+		return false, nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.db == nil && !m.hasExistingSessionMetaDBUnsafe() {
+		return false, nil
+	}
+	db, err := m.ensureSessionMetaDBUnsafe()
+	if err != nil {
+		return false, err
+	}
+	child, err := m.getSessionMetaUnsafe(key)
+	if err != nil {
+		if errors.Is(err, errSessionNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	if strings.TrimSpace(child.ParentSessionKey) != "" {
+		return false, nil
+	}
+	seen := map[string]bool{key: true}
+	curr := parentKey
+	for curr != "" {
+		if seen[curr] {
+			return false, nil
+		}
+		seen[curr] = true
+		meta, err := m.getSessionMetaUnsafe(curr)
+		if err != nil {
+			if errors.Is(err, errSessionNotFound) {
+				return false, nil
+			}
+			return false, err
+		}
+		curr = strings.TrimSpace(meta.ParentSessionKey)
+	}
+	result, err := db.ExecContext(ctx, `UPDATE sessions SET parent_session_key = ? WHERE key = ? AND parent_session_key = ''`, parentKey, key)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	if err != nil || n == 0 {
+		return false, err
+	}
+	if cached, ok := m.sessions[key]; ok && cached != nil {
+		cached.ParentSessionKey = parentKey
+	}
+	return true, nil
 }
 
 func (m *Manager) SetPinned(_ context.Context, key string, pinned bool) (*Session, error) {
@@ -1664,6 +1828,17 @@ func mergeToolCall(base, next agenttypes.ToolCall) agenttypes.ToolCall {
 		}
 		for key, value := range next.Meta {
 			merged.Meta[key] = value
+		}
+	}
+	if merged.Kind == agenttypes.ToolKindExecute && len(merged.Meta) > 0 {
+		if desc, _ := merged.Meta["description"].(string); strings.TrimSpace(desc) != "" {
+			desc = strings.TrimSpace(desc)
+			cmd, _ := merged.Meta["command"].(string)
+			cmd = strings.TrimSpace(cmd)
+			trimmedTitle := strings.TrimSpace(merged.Title)
+			if trimmedTitle == "" || (cmd != "" && (trimmedTitle == cmd || strings.TrimSpace(strings.TrimPrefix(trimmedTitle, "$")) == strings.TrimSpace(strings.TrimPrefix(cmd, "$")))) {
+				merged.Title = desc
+			}
 		}
 	}
 	return merged

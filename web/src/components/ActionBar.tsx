@@ -23,7 +23,8 @@ import { NoWorktreeIcon } from "./NoWorktreeIcon";
 import { CodexRateLimitIndicator } from "./CodexRateLimitIndicator";
 import { AgentMemoryIndicator } from "./AgentMemoryIndicator";
 import { deletePrompt, savePrompt } from "../services/prompts";
-import { collectPastedFiles, normalizePastedFiles } from "../services/pasteFiles";
+import { collectPastedFiles, hasClipboardPlainText, normalizePastedFiles } from "../services/pasteFiles";
+import { canReadHostClipboardFiles, pasteHostClipboardFiles } from "../services/hostClipboard";
 import { useFileDrop } from "../hooks/useFileDrop";
 import { matchesSendShortcut, type SendShortcut } from "../services/sendShortcut";
 import type { BlueRingGestureConfig } from "../services/quickSwitch";
@@ -494,6 +495,8 @@ export function ActionBar({
   const compositionGuardUntilRef = useRef(0);
   const inputHistoryDraftRef = useRef("");
   const applyingInputHistoryRef = useRef(false);
+  // Serialized text that history navigation last put into the editor; null when not browsing.
+  const inputHistoryAppliedTextRef = useRef<string | null>(null);
   const { isMobile } = useResponsive();
   const isConnected = status === "connected";
   const [displayStatus, setDisplayStatus] = useState<WSStatus>(status);
@@ -756,12 +759,14 @@ export function ActionBar({
   useEffect(() => {
     setInputHistoryIndex(null);
     inputHistoryDraftRef.current = "";
+    inputHistoryAppliedTextRef.current = null;
   }, [sessionHistoryKey]);
 
   useEffect(() => {
     if (inputHistoryIndex !== null && inputHistoryIndex >= inputHistory.length) {
       setInputHistoryIndex(null);
       inputHistoryDraftRef.current = "";
+      inputHistoryAppliedTextRef.current = null;
     }
   }, [inputHistory.length, inputHistoryIndex]);
 
@@ -912,11 +917,22 @@ export function ActionBar({
     activeToken: { type: "file" | "slash" | "prompt" | "command"; query: string } | null;
   }) => {
     setSerializedInput(payload.serializedText);
-    if (!applyingInputHistoryRef.current && inputHistoryIndex !== null) {
+    if (applyingInputHistoryRef.current) {
+      // Remember the recalled text exactly as the editor serializes it.
+      inputHistoryAppliedTextRef.current = payload.serializedText;
+    } else if (inputHistoryAppliedTextRef.current !== null && payload.serializedText !== inputHistoryAppliedTextRef.current) {
+      // The user really edited the recalled text: stop browsing history.
+      inputHistoryAppliedTextRef.current = null;
       setInputHistoryIndex(null);
       inputHistoryDraftRef.current = payload.serializedText;
     }
-    if (mode === "command") {
+    // Lexical fires update listeners for selection/focus-only changes too. While the
+    // recalled text is unchanged, keep the history position and don't open candidates;
+    // otherwise ArrowDown loses the index or gets captured by the candidate menu.
+    if (inputHistoryAppliedTextRef.current !== null) {
+      suppressedCommandCandidateTextRef.current = "";
+      setActiveToken(null);
+    } else if (mode === "command") {
       const query = payload.displayText.trim();
       if (!query) {
         suppressedCommandCandidateTextRef.current = "";
@@ -939,7 +955,7 @@ export function ActionBar({
       return;
     }
     requestAnimationFrame(syncEditorHeight);
-  }, [inputHistoryIndex, mode, syncEditorHeight]);
+  }, [mode, syncEditorHeight]);
 
   const applyInputHistoryAt = useCallback((index: number | null) => {
     const nextText = index === null ? inputHistoryDraftRef.current : inputHistory[index] || "";
@@ -1117,6 +1133,7 @@ export function ActionBar({
       setSerializedInput("");
       setInputHistoryIndex(null);
       inputHistoryDraftRef.current = "";
+      inputHistoryAppliedTextRef.current = null;
       setActiveToken(null);
       setCandidates([]);
       setActiveCandidateIndex(0);
@@ -1281,19 +1298,33 @@ export function ActionBar({
     return false;
   }, [candidates, activeCandidateIndex, applyCandidate, handleSend, isCompositionActive, isMobile, mobileEnterKeySends, mode, sendShortcut]);
 
+  const pasteHostClipboardAttachments = useCallback(() => {
+    if (sending || !currentRootId || !canReadHostClipboardFiles()) {
+      return;
+    }
+    void pasteHostClipboardFiles(appendPendingAttachments, (err) => {
+      reportError("file.write_failed", String((err as Error)?.message || t("action.uploadFailed")));
+    });
+  }, [appendPendingAttachments, currentRootId, sending, t]);
+
   const handleEditorPaste = useCallback((event: React.ClipboardEvent<HTMLDivElement>) => {
     if (sending || !currentRootId) {
       return;
     }
     const pastedFiles = collectPastedFiles(event.clipboardData);
-    if (pastedFiles.length === 0) {
+    if (pastedFiles.length > 0) {
+      // 微信“复制图片”和资源管理器给出的是文件列表（CF_HDROP），MIME 可能为空。
+      event.preventDefault();
+      event.stopPropagation();
+      void normalizePastedFiles(pastedFiles).then(appendPendingAttachments);
       return;
     }
-    // 微信“复制图片”和资源管理器给出的是文件列表（CF_HDROP），MIME 可能为空。
-    event.preventDefault();
-    event.stopPropagation();
-    void normalizePastedFiles(pastedFiles).then(appendPendingAttachments);
-  }, [appendPendingAttachments, currentRootId, sending]);
+    if (!hasClipboardPlainText(event.clipboardData) && canReadHostClipboardFiles()) {
+      event.preventDefault();
+      event.stopPropagation();
+      pasteHostClipboardAttachments();
+    }
+  }, [appendPendingAttachments, currentRootId, pasteHostClipboardAttachments, sending]);
 
   const isSelectedAgentUnavailable = agents.length > 0 ? agents.find((a) => a.name === agent)?.available === false : false;
   const canSend = (!!serializedInput.trim() || pendingAttachments.length > 0) && isConnected && !sending && !currentSession?.key?.startsWith("pending-") && (mode === "command" || !!agent);
@@ -1467,18 +1498,46 @@ export function ActionBar({
                   />
                 ) : (
                   <div
-                    title={item.content}
                     style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: "6px",
                       minWidth: 0,
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                      fontSize: "12px",
-                      color: "var(--text-secondary)",
-                      lineHeight: 1.35,
                     }}
                   >
-                    {item.content}
+                    {currentSession?.pending ? (
+                      <span
+                        title={t("action.queuePendingSteerHint")}
+                        style={{
+                          flexShrink: 0,
+                          fontSize: "10px",
+                          fontWeight: 600,
+                          lineHeight: 1.35,
+                          padding: "1px 6px",
+                          borderRadius: "999px",
+                          color: "var(--accent-color)",
+                          background: "color-mix(in srgb, var(--accent-color) 12%, transparent)",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {t("action.queuePendingSteer")}
+                      </span>
+                    ) : null}
+                    <div
+                      title={item.content}
+                      style={{
+                        minWidth: 0,
+                        flex: 1,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                        fontSize: "12px",
+                        color: "var(--text-secondary)",
+                        lineHeight: 1.35,
+                      }}
+                    >
+                      {item.content}
+                    </div>
                   </div>
                 )}
                 <div
@@ -1549,8 +1608,8 @@ export function ActionBar({
                       </button>
                       <button
                         type="button"
-                        aria-label={t("action.queueSendNow")}
-                        title={t("action.queueSendNow")}
+                        aria-label={t(currentSession?.pending ? "action.queueInterruptSendNow" : "action.queueSendNow")}
+                        title={t(currentSession?.pending ? "action.queueInterruptSendNow" : "action.queueSendNow")}
                         onMouseDown={(event) => event.preventDefault()}
                         onClick={() => void onSendQueuedMessageNow?.(item.id)}
                         style={{ width: "28px", height: "28px", border: "none", borderRadius: "7px", background: "transparent", color: "var(--text-secondary)", display: "inline-flex", alignItems: "center", justifyContent: "center", cursor: "pointer" }}
@@ -1628,6 +1687,7 @@ export function ActionBar({
               onPointerDown={onRequestFileContext}
               onKeyDown={handleKeyDown}
               onPaste={handleEditorPaste}
+              onEmptyPasteShortcut={pasteHostClipboardAttachments}
               onEnter={handleEditorEnter}
               enterKeyHint={isMobile && mobileEnterKeySends && mode === "chat" ? "send" : undefined}
               onCompositionStart={() => {

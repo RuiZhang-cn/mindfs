@@ -14,15 +14,59 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func installPlatformAutoStart(exe string, args []string, _ string) (string, error) {
-	powershellArgs := make([]string, 0, len(args))
-	for _, arg := range args {
-		powershellArgs = append(powershellArgs, "'"+strings.ReplaceAll(arg, "'", "''")+"'")
+func configureAutoStartShellCommand(cmd *exec.Cmd) {
+	if cmd == nil {
+		return
 	}
-	script := "& '" + strings.ReplaceAll(exe, "'", "''") + "' " + strings.Join(powershellArgs, " ")
-	command := windowsCommandLine([]string{"powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script})
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: windowsCreateNoWindow,
+	}
+}
+
+func autoStartVBSPath(logPath string) (string, error) {
+	if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
+		return filepath.Join(appData, "mindfs", "notifications", "MindFSAutoStart.vbs"), nil
+	}
+	if strings.TrimSpace(logPath) != "" {
+		return filepath.Join(filepath.Dir(logPath), "MindFSAutoStart.vbs"), nil
+	}
+	cfgDir, err := os.UserConfigDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(cfgDir, "mindfs", "notifications", "MindFSAutoStart.vbs"), nil
+}
+
+func autoStartVBSContent(exe string, args []string) string {
+	commandLine := windowsCommandLine(append([]string{exe}, args...))
+	escaped := strings.NewReplacer("\"", "\"\"", "\r", " ", "\n", " ").Replace(commandLine)
+	return "' Windowless logon launcher for MindFS.\r\n" +
+		"Option Explicit\r\n\r\n" +
+		"Dim shell, cmd\r\n" +
+		"Set shell = CreateObject(\"WScript.Shell\")\r\n" +
+		"cmd = \"" + escaped + "\"\r\n" +
+		"shell.Run cmd, 0, False\r\n"
+}
+
+func installPlatformAutoStart(exe string, args []string, logPath string) (string, error) {
+	vbsPath, err := autoStartVBSPath(logPath)
+	if err != nil {
+		return "", fmt.Errorf("resolve Windows startup launcher path: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(vbsPath), 0o755); err != nil {
+		return "", fmt.Errorf("create Windows startup launcher directory: %w", err)
+	}
+	if err := os.WriteFile(vbsPath, []byte(autoStartVBSContent(exe, args)), 0o644); err != nil {
+		return "", fmt.Errorf("write Windows startup launcher: %w", err)
+	}
+
+	command := windowsCommandLine([]string{"wscript.exe", "//B", "//NoLogo", vbsPath})
 	reg := exec.Command("reg.exe", "add", `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, "/v", "MindFS", "/t", "REG_SZ", "/d", command, "/f")
-	reg.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	reg.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: windowsCreateNoWindow,
+	}
 	if output, err := reg.CombinedOutput(); err != nil {
 		return "", fmt.Errorf("register Windows startup item: %s", strings.TrimSpace(string(output)))
 	}
@@ -73,14 +117,21 @@ func windowsParentShell() string {
 
 func removePlatformAutoStart() error {
 	reg := exec.Command("reg.exe", "delete", `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, "/v", "MindFS", "/f")
-	reg.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	reg.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: windowsCreateNoWindow,
+	}
 	output, err := reg.CombinedOutput()
 	if err != nil {
 		text := strings.ToLower(string(output))
-		if strings.Contains(text, "unable to find") || strings.Contains(text, "cannot find") {
-			return nil
+		if !strings.Contains(text, "unable to find") && !strings.Contains(text, "cannot find") {
+			return fmt.Errorf("remove Windows startup item: %s", strings.TrimSpace(string(output)))
 		}
-		return fmt.Errorf("remove Windows startup item: %s", strings.TrimSpace(string(output)))
+	}
+	if vbsPath, pathErr := autoStartVBSPath(""); pathErr == nil {
+		if rmErr := os.Remove(vbsPath); rmErr != nil && !os.IsNotExist(rmErr) {
+			return fmt.Errorf("remove Windows startup launcher: %w", rmErr)
+		}
 	}
 	return nil
 }

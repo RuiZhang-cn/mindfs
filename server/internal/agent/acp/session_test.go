@@ -283,6 +283,162 @@ func TestConvertEventPreservesACPHumanReadableToolTitle(t *testing.T) {
 	}
 }
 
+func TestConvertEventPreservesACPToolUpdateStatuses(t *testing.T) {
+	inProgress := acpsdk.ToolCallStatusInProgress
+	pending := acpsdk.ToolCallStatusPending
+	completed := acpsdk.ToolCallStatusCompleted
+	failed := acpsdk.ToolCallStatusFailed
+
+	for _, tc := range []struct {
+		name   string
+		status *acpsdk.ToolCallStatus
+		want   string
+	}{
+		{name: "in_progress", status: &inProgress, want: "in_progress"},
+		{name: "pending", status: &pending, want: "pending"},
+		{name: "completed", status: &completed, want: "complete"},
+		{name: "failed", status: &failed, want: "failed"},
+		{name: "nil", status: nil, want: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			event := convertEvent(SessionUpdate{
+				Type:      UpdateTypeToolUpdate,
+				SessionID: "session-1",
+				Raw: acpsdk.SessionUpdate{
+					ToolCallUpdate: &acpsdk.SessionToolCallUpdate{
+						ToolCallId: "tool-1",
+						Status:     tc.status,
+					},
+				},
+			})
+			toolCall, ok := event.Data.(types.ToolCall)
+			if !ok {
+				t.Fatalf("event.Data = %T, want ToolCall", event.Data)
+			}
+			if toolCall.Status != tc.want {
+				t.Fatalf("status = %q, want %q", toolCall.Status, tc.want)
+			}
+		})
+	}
+}
+
+func TestConvertEventExtractsACPRawInputAndCleansWindowsLocation(t *testing.T) {
+	t.Run("execute command summary replaces duplicate command title", func(t *testing.T) {
+		event := convertEvent(SessionUpdate{
+			Type:      UpdateTypeToolCall,
+			SessionID: "session-1",
+			Raw: acpsdk.SessionUpdate{
+				ToolCall: &acpsdk.SessionUpdateToolCall{
+					ToolCallId: "call-exec",
+					Title:      "go test ./...",
+					Kind:       acpsdk.ToolKindExecute,
+					Status:     acpsdk.ToolCallStatusInProgress,
+					RawInput: map[string]any{
+						"CommandLine": "go test ./...",
+						"toolSummary": "Run Go unit tests",
+					},
+				},
+			},
+		})
+		toolCall := event.Data.(types.ToolCall)
+		if toolCall.Title != "Run Go unit tests" {
+			t.Fatalf("title = %q, want Run Go unit tests", toolCall.Title)
+		}
+		if toolCall.Meta["command"] != "go test ./..." {
+			t.Fatalf("meta.command = %#v", toolCall.Meta["command"])
+		}
+		if toolCall.Meta["description"] != "Run Go unit tests" {
+			t.Fatalf("meta.description = %#v", toolCall.Meta["description"])
+		}
+		if _, ok := toolCall.Meta["input"].(string); !ok {
+			t.Fatalf("meta.input missing: %#v", toolCall.Meta)
+		}
+	})
+
+	t.Run("read extracts line range and cleans slash drive location", func(t *testing.T) {
+		event := convertEvent(SessionUpdate{
+			Type:      UpdateTypeToolCall,
+			SessionID: "session-1",
+			Raw: acpsdk.SessionUpdate{
+				ToolCall: &acpsdk.SessionUpdateToolCall{
+					ToolCallId: "call-read",
+					Title:      "File /C:/xiangmu/MindFS-OMP/README.md",
+					Kind:       acpsdk.ToolKindRead,
+					Status:     acpsdk.ToolCallStatusPending,
+					Locations:  []acpsdk.ToolCallLocation{{Path: "/C:/xiangmu/MindFS-OMP/README.md"}},
+					RawInput: map[string]any{
+						"Path":      "/C:/xiangmu/MindFS-OMP/README.md",
+						"StartLine": float64(10),
+						"EndLine":   float64(80),
+					},
+				},
+			},
+		})
+		toolCall := event.Data.(types.ToolCall)
+		if len(toolCall.Locations) != 1 || toolCall.Locations[0].Path != "C:/xiangmu/MindFS-OMP/README.md" {
+			t.Fatalf("locations = %#v", toolCall.Locations)
+		}
+		if toolCall.Meta["filePath"] != "C:/xiangmu/MindFS-OMP/README.md" {
+			t.Fatalf("meta.filePath = %#v", toolCall.Meta["filePath"])
+		}
+		if toolCall.Meta["startLine"] != 10 || toolCall.Meta["endLine"] != 80 {
+			t.Fatalf("line range = (%#v, %#v), want (10, 80)", toolCall.Meta["startLine"], toolCall.Meta["endLine"])
+		}
+	})
+}
+
+func TestConvertEventExtractsACPRawOutputWhenContentMissing(t *testing.T) {
+	failed := acpsdk.ToolCallStatusFailed
+	t.Run("failed without content extracts error and output", func(t *testing.T) {
+		event := convertEvent(SessionUpdate{
+			Type:      UpdateTypeToolUpdate,
+			SessionID: "session-1",
+			Raw: acpsdk.SessionUpdate{
+				ToolCallUpdate: &acpsdk.SessionToolCallUpdate{
+					ToolCallId: "call-fail",
+					Status:     &failed,
+					RawOutput: map[string]any{
+						"error": "file does not exist",
+					},
+				},
+			},
+		})
+		toolCall := event.Data.(types.ToolCall)
+		if toolCall.Meta["error"] != "file does not exist" {
+			t.Fatalf("meta.error = %#v", toolCall.Meta["error"])
+		}
+		if toolCall.Meta["output"] != "file does not exist" {
+			t.Fatalf("meta.output = %#v", toolCall.Meta["output"])
+		}
+	})
+
+	t.Run("failed with content keeps error but skips duplicate output", func(t *testing.T) {
+		event := convertEvent(SessionUpdate{
+			Type:      UpdateTypeToolUpdate,
+			SessionID: "session-1",
+			Raw: acpsdk.SessionUpdate{
+				ToolCallUpdate: &acpsdk.SessionToolCallUpdate{
+					ToolCallId: "call-fail-content",
+					Status:     &failed,
+					Content: []acpsdk.ToolCallContent{
+						acpsdk.ToolContent(acpsdk.TextBlock("permission denied")),
+					},
+					RawOutput: map[string]any{
+						"error": "permission denied",
+					},
+				},
+			},
+		})
+		toolCall := event.Data.(types.ToolCall)
+		if toolCall.Meta["error"] != "permission denied" {
+			t.Fatalf("meta.error = %#v", toolCall.Meta["error"])
+		}
+		if _, exists := toolCall.Meta["output"]; exists {
+			t.Fatalf("meta.output should be omitted when Content exists: %#v", toolCall.Meta)
+		}
+	})
+}
+
 func TestConvertEventMapsACPPlanUpdateMarkdownAndFileToPlanUpdate(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -570,4 +726,147 @@ func TestACPTurnUsageMetaIgnoresUnknownShape(t *testing.T) {
 			t.Fatalf("meta %#v should not parse", meta)
 		}
 	}
+}
+
+func TestConvertEventResolvesToolUpdateSummaryAndExtractsSteps(t *testing.T) {
+	t.Run("tool_call_update resolves description over echoed command title", func(t *testing.T) {
+		title := "Get-ChildItem -Path C:\\xiangmu"
+		kind := acpsdk.ToolKindExecute
+		completed := acpsdk.ToolCallStatusCompleted
+		event := convertEvent(SessionUpdate{
+			Type:      UpdateTypeToolUpdate,
+			SessionID: "session-1",
+			Raw: acpsdk.SessionUpdate{
+				ToolCallUpdate: &acpsdk.SessionToolCallUpdate{
+					ToolCallId: "call-upd",
+					Title:      &title,
+					Kind:       &kind,
+					Status:     &completed,
+					RawInput: map[string]any{
+						"CommandLine": "Get-ChildItem -Path C:\\xiangmu",
+						"toolSummary": "List workspace files",
+					},
+				},
+			},
+		})
+		toolCall := event.Data.(types.ToolCall)
+		if toolCall.Title != "List workspace files" {
+			t.Fatalf("title = %q, want List workspace files", toolCall.Title)
+		}
+		if toolCall.Meta["description"] != "List workspace files" {
+			t.Fatalf("meta.description = %#v", toolCall.Meta["description"])
+		}
+	})
+
+	t.Run("extractACPRawInputMeta preserves compact steps array", func(t *testing.T) {
+		event := convertEvent(SessionUpdate{
+			Type:      UpdateTypeToolCall,
+			SessionID: "session-1",
+			Raw: acpsdk.SessionUpdate{
+				ToolCall: &acpsdk.SessionUpdateToolCall{
+					ToolCallId: "call-steps",
+					Title:      "Run update_steps",
+					Kind:       acpsdk.ToolKindOther,
+					Status:     acpsdk.ToolCallStatusCompleted,
+					RawInput: map[string]any{
+						"steps": []any{
+							map[string]any{"title": "Step one", "status": "done"},
+							map[string]any{"title": "Step two", "status": "in_progress"},
+						},
+					},
+				},
+			},
+		})
+		toolCall := event.Data.(types.ToolCall)
+		steps, ok := toolCall.Meta["steps"].([]map[string]string)
+		if !ok || len(steps) != 2 {
+			t.Fatalf("meta.steps = %#v", toolCall.Meta["steps"])
+		}
+		if steps[0]["title"] != "Step one" || steps[0]["status"] != "done" || steps[1]["status"] != "in_progress" {
+			t.Fatalf("unexpected steps: %#v", steps)
+		}
+	})
+}
+
+func TestSteerMessageACPOutcomeHandling(t *testing.T) {
+	t.Run("steeringSupportedFromMeta handles top-level and agentCapabilities meta", func(t *testing.T) {
+		if steeringSupportedFromMeta(nil) {
+			t.Fatal("nil meta should not support steering")
+		}
+		if steeringSupportedFromMeta(map[string]any{"steering": map[string]any{"supported": false}}) {
+			t.Fatal("supported=false should not support steering")
+		}
+		if !steeringSupportedFromMeta(map[string]any{"steering": map[string]any{"supported": true}}) {
+			t.Fatal("supported=true should support steering")
+		}
+	})
+
+	t.Run("Process.SteerMessage sends _session/steering and handles injected vs promptRequired", func(t *testing.T) {
+		clientToPeerR, clientToPeerW := io.Pipe()
+		peerToClientR, peerToClientW := io.Pipe()
+		defer clientToPeerR.Close()
+		defer clientToPeerW.Close()
+		defer peerToClientR.Close()
+		defer peerToClientW.Close()
+
+		proc := &Process{
+			agentName: "omp",
+			sessions: map[string]*sessionState{
+				"chat-1": {ID: "acp-sess-1"},
+			},
+			sessionsByID: map[string]*sessionState{},
+			capability: CapabilitySnapshot{
+				SupportsSessionSteering: true,
+			},
+		}
+		proc.client = &mindfsClient{proc: proc}
+		proc.conn = acpsdk.NewClientSideConnection(proc.client, clientToPeerW, peerToClientR)
+
+		go func() {
+			dec := json.NewDecoder(clientToPeerR)
+			enc := json.NewEncoder(peerToClientW)
+			for i := 0; i < 2; i++ {
+				var req struct {
+					ID     json.RawMessage `json:"id"`
+					Method string          `json:"method"`
+					Params struct {
+						SessionID string `json:"sessionId"`
+						Prompt    []struct {
+							Type string `json:"type"`
+							Text string `json:"text"`
+						} `json:"prompt"`
+						Meta map[string]any `json:"_meta"`
+					} `json:"params"`
+				}
+				if err := dec.Decode(&req); err != nil {
+					return
+				}
+				outcome := "injected"
+				if len(req.Params.Prompt) > 0 && req.Params.Prompt[0].Text == "when-idle" {
+					outcome = "promptRequired"
+				}
+				_ = enc.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result": map[string]any{
+						"outcome":   outcome,
+						"sessionId": req.Params.SessionID,
+					},
+				})
+			}
+		}()
+
+		ok, err := proc.SteerMessage(context.Background(), "chat-1", "also check tests")
+		if err != nil || !ok {
+			t.Fatalf("first SteerMessage = (%t, %v), want (true, nil)", ok, err)
+		}
+		ok, err = proc.SteerMessage(context.Background(), "chat-1", "when-idle")
+		if err != nil || ok {
+			t.Fatalf("second SteerMessage = (%t, %v), want (false, nil)", ok, err)
+		}
+		proc.capability.SupportsSessionSteering = false
+		if unsupported, err := proc.SteerMessage(context.Background(), "chat-1", "ignored"); err != nil || unsupported {
+			t.Fatalf("unsupported SteerMessage = (%t, %v), want (false, nil)", unsupported, err)
+		}
+	})
 }

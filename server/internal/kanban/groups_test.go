@@ -298,9 +298,17 @@ func TestGroupConcurrencyDoesNotCountOtherGroupsUsingSameTemplate(t *testing.T) 
 	}
 	candidate.CreateWorktree = false
 	other.CreateWorktree = false
-	other.GroupID = "group-b"
 	if s.hasSlot(candidate, template, []Task{other}) {
-		t.Fatal("shared workspaces must remain serialized across groups")
+		t.Fatal("shared workspace task in same group exceeded concurrency")
+	}
+	other.GroupID = "group-b"
+	if !s.hasSlot(candidate, template, []Task{other}) {
+		t.Fatal("shared workspace task in unrelated group consumed candidate concurrency")
+	}
+	other.GroupID = "group-a"
+	other.CreateWorktree = true
+	if !s.hasSlot(candidate, template, []Task{other}) {
+		t.Fatal("worktree task consumed shared workspace concurrency")
 	}
 }
 
@@ -714,6 +722,14 @@ func TestGroupRunNowBypassesOnlyConcurrency(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			s, store, g := groupFixture(t)
+			serial, err := s.Templates.GetTaskTemplate(groupTemplateID(t, s))
+			if err != nil {
+				t.Fatal(err)
+			}
+			serial.MaxConcurrency = 1
+			if _, err := s.SaveTaskTemplate(ctx, serial); err != nil {
+				t.Fatal(err)
+			}
 			upstream := groupTask(t, s, g, "dependency")
 			busy := groupTask(t, s, g, "occupies shared workspace")
 			target := groupTask(t, s, g, "start immediately", upstream.Task.ID)

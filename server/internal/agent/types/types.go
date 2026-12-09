@@ -7,6 +7,12 @@ import (
 	"time"
 )
 
+// TurnSteerer is optionally implemented by runtime sessions that support
+// lossless mid-turn message injection without interrupting the current turn.
+type TurnSteerer interface {
+	SteerMessage(ctx context.Context, content string) (bool, error)
+}
+
 // Session is the interface for all agent sessions.
 type Session interface {
 	// SendMessage sends a message to the current session.
@@ -302,6 +308,7 @@ const (
 	EventTypeLogin        EventType = "login_notice"
 	EventTypeMessageDone  EventType = "message_done"
 	EventTypeRecovery     EventType = "recovery"
+	EventTypeSteerMessage EventType = "steer_message"
 )
 
 // Event is a normalized session update emitted by any agent backend.
@@ -326,6 +333,13 @@ type ThoughtChunk struct {
 	TaskID          string `json:"taskId,omitempty"`
 	SubagentType    string `json:"subagentType,omitempty"`
 	TaskDescription string `json:"taskDescription,omitempty"`
+}
+
+// SteeredUserMessage represents a user supplement injected into an in-flight turn.
+type SteeredUserMessage struct {
+	ID        string    `json:"id,omitempty"`
+	Content   string    `json:"content"`
+	Timestamp time.Time `json:"timestamp"`
 }
 
 type MessageDone struct {

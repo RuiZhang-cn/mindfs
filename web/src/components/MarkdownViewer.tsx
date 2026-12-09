@@ -4,10 +4,16 @@ import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import rehypeKatex from "rehype-katex";
 import rehypeRaw from "rehype-raw";
-import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
+import rehypeSanitize from "rehype-sanitize";
 import Prism from "prismjs";
 import { copyText } from "../services/clipboard";
 import { fetchProofProtectedBlob } from "../services/file";
+import {
+  markdownSanitizeSchema,
+  markdownUrlTransform,
+  rehypeNormalizeLocalFileHrefs,
+  resolveMarkdownHref,
+} from "../services/markdownLinks";
 import { openExternalURL } from "../services/platformNavigation";
 import { useI18n } from "../i18n";
 import { buildDiffCodeRows, type DiffCodeRow } from "./gitDiffModel";
@@ -439,41 +445,6 @@ function MarkdownCodeBlock({
   );
 }
 
-function normalizePosixPath(input: string): string {
-  const absolute = input.startsWith("/");
-  const parts = input.split("/").filter((part) => part && part !== ".");
-  const normalized: string[] = [];
-  for (const part of parts) {
-    if (part === "..") {
-      normalized.pop();
-      continue;
-    }
-    normalized.push(part);
-  }
-  return absolute ? `/${normalized.join("/")}` : normalized.join("/");
-}
-
-function dirnamePosix(input: string): string {
-  const normalized = normalizePosixPath(input.replace(/\\/g, "/"));
-  if (!normalized || !normalized.includes("/")) return ".";
-  const parts = normalized.split("/");
-  parts.pop();
-  return parts.join("/") || ".";
-}
-
-function resolveMarkdownHref(currentPath: string, href: string): string {
-  const trimmed = href.trim();
-  if (!trimmed) return "";
-  if (trimmed.startsWith("file://")) {
-    return decodeURIComponent(trimmed.slice("file://".length));
-  }
-  if (trimmed.startsWith("/")) {
-    return decodeURIComponent(trimmed);
-  }
-  const baseDir = currentPath ? dirnamePosix(currentPath) : ".";
-  return decodeURIComponent(normalizePosixPath(`${baseDir}/${trimmed}`));
-}
-
 function isExternalHref(href: string): boolean {
   return /^(https?:|mailto:|tel:)/i.test(href);
 }
@@ -481,15 +452,6 @@ function isExternalHref(href: string): boolean {
 function isDirectImageSrc(src: string): boolean {
   return /^(https?:|data:|blob:)/i.test(src);
 }
-
-const markdownSanitizeSchema = {
-  ...defaultSchema,
-  attributes: {
-    ...defaultSchema.attributes,
-    p: [...(defaultSchema.attributes?.p || []), "align"],
-    img: [...(defaultSchema.attributes?.img || []), "alt", "title", "width"],
-  },
-};
 
 function normalizeMarkdownMathDelimiters(content: string): string {
   const lines = content.split("\n");
@@ -610,6 +572,7 @@ function MarkdownViewerInner({
   currentPath = "",
   root,
   onFileClick,
+  onOpenInIDEA,
   targetLine,
   contentRef,
   scrollContainerRef,
@@ -621,6 +584,7 @@ function MarkdownViewerInner({
   currentPath?: string;
   root?: string;
   onFileClick?: (path: string) => void;
+  onOpenInIDEA?: (path: string) => void;
   targetLine?: number;
   contentRef?: React.RefObject<HTMLDivElement | null>;
   scrollContainerRef?: React.RefObject<HTMLDivElement | null>;
@@ -631,6 +595,7 @@ function MarkdownViewerInner({
   const { t } = useI18n();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const onFileClickRef = useRef(onFileClick);
+  const onOpenInIDEARef = useRef(onOpenInIDEA);
   const sourceLineSelector = useMemo(() => {
     if (!targetLine || targetLine < 1) return "";
     return "[data-source-line]";
@@ -651,6 +616,10 @@ function MarkdownViewerInner({
   useEffect(() => {
     onFileClickRef.current = onFileClick;
   }, [onFileClick]);
+
+  useEffect(() => {
+    onOpenInIDEARef.current = onOpenInIDEA;
+  }, [onOpenInIDEA]);
 
   useEffect(() => {
     if (compactOutline) setIsOutlineCollapsed(true);
@@ -773,6 +742,7 @@ function MarkdownViewerInner({
   };
 
   const hasFileClick = Boolean(onFileClick);
+  const hasOpenInIDEA = Boolean(onOpenInIDEA);
   // Component types must not change with each streamed chunk: that remounts
   // unchanged paragraphs, images, and code blocks instead of updating them.
   const markdownComponents = useMemo<NonNullable<React.ComponentProps<typeof ReactMarkdown>["components"]>>(() => ({
@@ -811,12 +781,12 @@ function MarkdownViewerInner({
             />
           ),
           a: ({ href = "", children, ...props }) => {
-            if (!href || href.startsWith("#") || isExternalHref(href) || !hasFileClick) {
+            if (!href || href.startsWith("#") || isExternalHref(href) || (!hasFileClick && !hasOpenInIDEA)) {
               const shouldOpenExternally = isExternalHref(href);
               return (
                 <a
                   {...props}
-                  href={href}
+                  href={href || undefined}
                   style={{ color: "var(--accent-color)", cursor: shouldOpenExternally ? "pointer" : undefined }}
                   onClick={
                     shouldOpenExternally
@@ -833,20 +803,86 @@ function MarkdownViewerInner({
               );
             }
             const resolvedPath = resolveMarkdownHref(currentPath, href);
-            return (
+            const linkElement = (
               <a
                 href="#"
                 onClick={(e) => {
                   e.preventDefault();
-                  if (resolvedPath) {
-                    onFileClickRef.current?.(resolvedPath);
+                  if (!resolvedPath) return;
+                  if (e.altKey && onOpenInIDEARef.current) {
+                    onOpenInIDEARef.current(resolvedPath);
+                    return;
                   }
+                  if (onFileClickRef.current) {
+                    onFileClickRef.current(resolvedPath);
+                    return;
+                  }
+                  onOpenInIDEARef.current?.(resolvedPath);
                 }}
                 style={{ color: "var(--accent-color)", cursor: "pointer" }}
                 {...props}
               >
                 {children}
               </a>
+            );
+            if (!hasOpenInIDEA || !resolvedPath) {
+              return linkElement;
+            }
+            return (
+              <>
+                {linkElement}
+                <button
+                  type="button"
+                  aria-label={t("fileViewer.openInIDEA")}
+                  title={t("fileViewer.openInIDEAShortcut")}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onOpenInIDEARef.current?.(resolvedPath);
+                  }}
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    verticalAlign: "middle",
+                    marginLeft: "3px",
+                    padding: "1px 3px",
+                    border: "none",
+                    borderRadius: "4px",
+                    background: "transparent",
+                    color: "var(--text-secondary)",
+                    opacity: 0.55,
+                    cursor: "pointer",
+                    lineHeight: 1,
+                  }}
+                  onMouseEnter={(e) => {
+                    e.currentTarget.style.opacity = "1";
+                    e.currentTarget.style.color = "var(--accent-color)";
+                    e.currentTarget.style.background = "rgba(59, 130, 246, 0.08)";
+                  }}
+                  onMouseLeave={(e) => {
+                    e.currentTarget.style.opacity = "0.55";
+                    e.currentTarget.style.color = "var(--text-secondary)";
+                    e.currentTarget.style.background = "transparent";
+                  }}
+                >
+                  <svg
+                    width="12"
+                    height="12"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+                    <polyline points="15 3 21 3 21 9" />
+                    <line x1="10" y1="14" x2="21" y2="3" />
+                  </svg>
+                </button>
+              </>
             );
           },
           table: ({ node, ...props }: any) => (
@@ -965,14 +1001,15 @@ function MarkdownViewerInner({
               />
             );
           },
-  }), [currentPath, headingsByLine, hasFileClick, root]);
+  }), [currentPath, headingsByLine, hasFileClick, hasOpenInIDEA, root, t]);
 
   const renderedMarkdown = useMemo(() => (
     <ReactMarkdown
         // Single tildes denote ranges (21~22, 6~7); require ~~ for strikethrough.
         remarkPlugins={[[remarkGfm, { singleTilde: false }], remarkMath]}
         remarkRehypeOptions={{ allowDangerousHtml: true }}
-        rehypePlugins={[rehypeRaw, [rehypeSanitize, markdownSanitizeSchema], rehypeKatex]}
+        rehypePlugins={[rehypeRaw, rehypeNormalizeLocalFileHrefs, [rehypeSanitize, markdownSanitizeSchema], rehypeKatex]}
+        urlTransform={markdownUrlTransform}
         components={markdownComponents}
       >
         {normalizedContent}

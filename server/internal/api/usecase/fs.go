@@ -93,6 +93,7 @@ func parentDir(path string) string {
 // resolveFileReadTarget keeps project paths (including virtual metadata) on the
 // managed root and supports explicit external absolute paths for file reads only.
 func resolveFileReadTarget(root fs.RootInfo, input string) (fs.RootInfo, string, bool, error) {
+	input = fs.NormalizeWindowsLeadingSlash(strings.TrimSpace(input))
 	path, err := root.NormalizePath(input)
 	if err == nil {
 		return root, path, false, nil

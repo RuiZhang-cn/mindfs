@@ -1,4 +1,4 @@
-import React, { memo, useMemo } from "react";
+import { memo, useMemo } from "react";
 import { JSONUIProvider, Renderer as JsonRenderer } from "@json-render/react";
 import { registry } from "./registry";
 

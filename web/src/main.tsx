@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "./index.css";
 import { App } from "./App";
@@ -7,7 +7,9 @@ import { applyAppearanceMode, getAppearanceMode } from "./services/appearance";
 import { isHarmonyRuntime, isNativeShellRuntime } from "./services/runtime";
 import { Login } from "./components/Login";
 import { NodesPage } from "./components/NodesPage";
+import { ProviderUsagePage } from "./components/ProviderUsagePage";
 import { isNodePage, rememberNodePage, returnNodePageURL } from "./services/nodePage";
+import { isUsagePage } from "./services/usagePage";
 import { I18nProvider, translateNow } from "./i18n";
 
 applyAppearanceMode();
@@ -610,6 +612,7 @@ function AppRoot() {
     return <Login onOpenNode={(nodeURL) => window.location.assign(nodeURL)} />;
   }
   if (isNodePage()) return <NodesPage />;
+  if (isUsagePage()) return <ProviderUsagePage />;
   return <App onGoHome={goToNodePage} />;
 }
 

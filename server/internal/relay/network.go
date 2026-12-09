@@ -3,9 +3,11 @@ package relay
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -24,7 +26,58 @@ const relayDirectTimeout = 5 * time.Second
 
 // Auto starts directly and remembers a successful proxy fallback until the mode
 // changes or MindFS restarts. HTTP requests and WebSockets share this decision.
-type relayNetwork struct{ state atomic.Uint32 }
+// The proxy comes from the relay-proxy startup option when set, otherwise from
+// HTTP(S)_PROXY; the option applies only to relay traffic, not to agents.
+type relayNetwork struct {
+	state atomic.Uint32
+	proxy atomic.Pointer[url.URL]
+}
+
+func parseRelayProxy(raw string) (*url.URL, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	proxyURL, err := url.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("relay proxy %q: %w", raw, err)
+	}
+	// gorilla/websocket dials http (CONNECT) and socks5 proxies; it has no
+	// https-proxy dialer, so reject it rather than fail only on WebSockets.
+	switch proxyURL.Scheme {
+	case "http", "socks5", "socks5h":
+	default:
+		return nil, fmt.Errorf("relay proxy %q: scheme must be http, socks5 or socks5h", raw)
+	}
+	if proxyURL.Host == "" {
+		return nil, fmt.Errorf("relay proxy %q: missing host", raw)
+	}
+	return proxyURL, nil
+}
+
+func (n *relayNetwork) proxyFor(req *http.Request) (*url.URL, error) {
+	if proxyURL := n.proxy.Load(); proxyURL != nil {
+		// Match ProxyFromEnvironment: loopback relay endpoints are never proxied.
+		host := req.URL.Hostname()
+		if ip := net.ParseIP(host); host == "localhost" || (ip != nil && ip.IsLoopback()) {
+			return nil, nil
+		}
+		return proxyURL, nil
+	}
+	return http.ProxyFromEnvironment(req)
+}
+
+// SetProxy routes relay fallback and system-mode traffic through raw (for
+// example http://127.0.0.1:10808) instead of HTTP(S)_PROXY. Empty restores the
+// environment proxy.
+func (m *Manager) SetProxy(raw string) error {
+	proxyURL, err := parseRelayProxy(raw)
+	if err != nil {
+		return err
+	}
+	m.service.network.proxy.Store(proxyURL)
+	return nil
+}
 
 func networkMode(mode string) uint32 {
 	switch mode {
@@ -58,7 +111,7 @@ func (n *relayNetwork) transport() *relayTransport {
 	autoDirect.TLSHandshakeTimeout = relayDirectTimeout
 	autoDirect.ResponseHeaderTimeout = relayDirectTimeout
 	system := http.DefaultTransport.(*http.Transport).Clone()
-	system.Proxy = http.ProxyFromEnvironment
+	system.Proxy = n.proxyFor
 	return &relayTransport{network: n, direct: direct, autoDirect: autoDirect, system: system}
 }
 
@@ -75,7 +128,7 @@ func (t *relayTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if state != networkAuto || !networkFailure(req.Context(), err) {
 		return resp, err
 	}
-	proxy, proxyErr := http.ProxyFromEnvironment(req)
+	proxy, proxyErr := t.network.proxyFor(req)
 	if proxyErr != nil || proxy == nil {
 		return resp, err
 	}
@@ -110,7 +163,7 @@ func (t *relayTransport) CloseIdleConnections() {
 
 func (n *relayNetwork) dialWebSocket(ctx context.Context, endpoint string, headers http.Header, base websocket.Dialer) (*websocket.Conn, *http.Response, error) {
 	state := n.state.Load()
-	base.Proxy = http.ProxyFromEnvironment
+	base.Proxy = n.proxyFor
 	if state == networkSystem || state == networkAutoProxy {
 		return base.DialContext(ctx, endpoint, headers)
 	}
@@ -128,7 +181,7 @@ func (n *relayNetwork) dialWebSocket(ctx context.Context, endpoint string, heade
 	if parseErr != nil {
 		return conn, resp, err
 	}
-	proxy, proxyErr := http.ProxyFromEnvironment(req)
+	proxy, proxyErr := n.proxyFor(req)
 	if proxyErr != nil || proxy == nil {
 		return conn, resp, err
 	}

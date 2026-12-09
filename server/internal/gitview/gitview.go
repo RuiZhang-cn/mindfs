@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -1306,6 +1307,33 @@ func countFileLines(path string) (int, error) {
 	return count, nil
 }
 
+// Non-git roots are the common case here: every configured root is probed for a
+// repository on each directory refresh. Remember a probe miss briefly so repeats
+// neither respawn git nor log the expected failure, and so a root that later gets
+// `git init` is still picked up once the entry expires.
+const gitProbeMissTTL = 10 * time.Minute
+
+var (
+	gitProbeMisses sync.Map // dir -> time.Time (miss expiry)
+	errNotGitRepo  = errors.New("not a git repository")
+)
+
+func isGitProbe(args []string) bool {
+	return len(args) > 0 && args[0] == "rev-parse"
+}
+
+func gitProbeMissed(dir string) bool {
+	expiry, ok := gitProbeMisses.Load(dir)
+	if !ok {
+		return false
+	}
+	if until, ok := expiry.(time.Time); ok && time.Now().Before(until) {
+		return true
+	}
+	gitProbeMisses.Delete(dir)
+	return false
+}
+
 func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 	out, err := runGitBytes(ctx, dir, args...)
 	if err != nil {
@@ -1315,6 +1343,10 @@ func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 }
 
 func runGitBytes(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	probe := isGitProbe(args)
+	if probe && gitProbeMissed(dir) {
+		return nil, errNotGitRepo
+	}
 	// Add timeout if not already set (30 seconds for Windows compatibility)
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
@@ -1324,6 +1356,10 @@ func runGitBytes(ctx context.Context, dir string, args ...string) ([]byte, error
 	cmd := newGitCommand(ctx, append([]string{"-C", dir}, args...)...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
+		if probe && strings.Contains(strings.ToLower(string(out)), "not a git repository") {
+			gitProbeMisses.Store(dir, time.Now().Add(gitProbeMissTTL))
+			return nil, formatGitError(err, out)
+		}
 		log.Printf("[git] command.error dir=%q args=%q err=%v output=%q", dir, append([]string{"-C", dir}, args...), err, strings.TrimSpace(string(out)))
 		return nil, formatGitError(err, out)
 	}

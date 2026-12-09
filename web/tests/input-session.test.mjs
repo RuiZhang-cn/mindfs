@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { resolveInputSession } from "../src/services/inputSession.ts";
+import { resolveInputSession, shouldUpdateDrawerForStream } from "../src/services/inputSession.ts";
 
 const main = { key: "main", root_id: "project" };
 const drawer = { key: "drawer", root_id: "project" };
@@ -17,3 +17,11 @@ const legacy = { session_key: "legacy" };
 assert.equal(resolveInputSession("project", false, legacy, null), legacy);
 const pending = { key: "pending-1", root_id: "project" };
 assert.equal(resolveInputSession("project", true, main, pending), pending);
+
+assert.equal(shouldUpdateDrawerForStream("session-a", "session-a"), true);
+assert.equal(shouldUpdateDrawerForStream("pending-123", "session-a"), false);
+assert.equal(shouldUpdateDrawerForStream("pending-123", "pending-123"), false);
+assert.equal(shouldUpdateDrawerForStream("session-b", "session-a"), false);
+assert.equal(shouldUpdateDrawerForStream(null, "session-a"), false);
+assert.equal(shouldUpdateDrawerForStream("", "session-a"), false);
+assert.equal(shouldUpdateDrawerForStream("session-a", ""), false);

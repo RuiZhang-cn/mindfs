@@ -18,9 +18,19 @@ import { FileEditStore, fileEditKey, MAX_EDITABLE_FILE_BYTES } from "../services
 import { FileEditor } from "./FileEditor";
 import { FileOperationItems, FileMenuIcon, fileMenuItemStyle, MoreMenuButton, moreMenuPopoverStyle, menuOverlayStyle, MoveFilePopover } from "./FileOperations";
 
-function FileViewerMenu({ root, rootPath, path, downloading, onDownload, onEdit, onComplete }: {
+function IDEALaunchIcon({ size = 14 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flexShrink: 0 }}>
+      <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+      <polyline points="15 3 21 3 21 9" />
+      <line x1="10" y1="14" x2="21" y2="3" />
+    </svg>
+  );
+}
+
+function FileViewerMenu({ root, rootPath, path, downloading, onDownload, onOpenInIDEA, onEdit, onComplete }: {
   root: string; rootPath?: string; path: string; downloading: boolean; onDownload: () => void;
-  onEdit?: () => void; onComplete?: () => void | Promise<void>;
+  onOpenInIDEA?: () => void; onEdit?: () => void; onComplete?: () => void | Promise<void>;
 }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
@@ -35,6 +45,7 @@ function FileViewerMenu({ root, rootPath, path, downloading, onDownload, onEdit,
   return <div ref={ref} style={{ position: "relative" }} onKeyDown={event => { if (event.key === "Escape") { setOpen(false); setMoveOpen(false); } }}>
     <MoreMenuButton open={open} label={t("fileOperation.menu")} onClick={() => { setMoveOpen(false); setOpen(value => !value); }} />
     {open && <div role="menu" style={moreMenuPopoverStyle}>
+      {onOpenInIDEA && !isNativeShellRuntime() && <button type="button" role="menuitem" style={fileMenuItemStyle} onClick={() => { setOpen(false); onOpenInIDEA(); }}><span aria-hidden="true" style={{ width: 18, height: 18, display: "inline-flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}><IDEALaunchIcon size={14} /></span><span>{t("fileViewer.openInIDEA")}</span></button>}
       <button type="button" role="menuitem" style={fileMenuItemStyle} disabled={!root || downloading} onClick={() => { setOpen(false); onDownload(); }}><FileMenuIcon action="download" /><span>{t("fileOperation.download")}</span></button>
       {onEdit && <button type="button" role="menuitem" style={fileMenuItemStyle} onClick={() => { setOpen(false); onEdit(); }}><FileMenuIcon action="edit" /><span>{t("fileEditor.edit")}</span></button>}
       {root && !/^(?:\/|[A-Za-z]:)/.test(path) && <FileOperationItems root={root} path={path} onMove={() => { setOpen(false); setMoveOpen(true); }} onComplete={async () => { await onComplete?.(); setOpen(false); }} />}
@@ -61,6 +72,12 @@ type FileViewerProps = {
   onSessionClick?: (sessionKey: string) => void;
   onPathClick?: (path: string) => void;
   onFileClick?: (path: string) => void;
+  onOpenInIDEA?: (target: {
+    root?: string;
+    path: string;
+    line?: number;
+    column?: number;
+  }) => Promise<void> | void;
   onSelectionChange?: (selection: {
     filePath: string;
     text?: string;
@@ -147,7 +164,7 @@ function Breadcrumbs({ root, path, onPathClick }: { root?: string; path: string;
   );
 }
 
-export function FileViewer({ rootPath, onFileOperationComplete, editStore, onFileUpdated, onFileSaved, file, onSessionClick, onPathClick, onFileClick, onSelectionChange, initialScrollTop = 0, onScrollTopChange, isVisible = true }: FileViewerProps) {
+export function FileViewer({ rootPath, onFileOperationComplete, editStore, onFileUpdated, onFileSaved, file, onSessionClick, onPathClick, onFileClick, onOpenInIDEA, onSelectionChange, initialScrollTop = 0, onScrollTopChange, isVisible = true }: FileViewerProps) {
   const { t } = useI18n();
   const showOutline = useSyncExternalStore(subscribeMarkdownOutline, isMarkdownOutlineEnabled, () => true);
   const editKey = fileEditKey(file?.root || "", file?.path || "");
@@ -200,11 +217,13 @@ export function FileViewer({ rootPath, onFileOperationComplete, editStore, onFil
   const canEdit = !!file?.root && file.encoding === "utf-8" && file.size <= MAX_EDITABLE_FILE_BYTES
     && !/^(?:\/|[A-Za-z]:)/.test(file.path);
   const [isDownloading, setIsDownloading] = useState(false);
+  const [openingInIDEA, setOpeningInIDEA] = useState(false);
   const [editorActions, setEditorActions] = useState<HTMLSpanElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const restoredScrollKeyRef = useRef("");
   const contentRootRef = useRef<HTMLDivElement | null>(null);
   const codeContentRef = useRef<HTMLElement | null>(null);
+  const selectedStartLineRef = useRef<number | undefined>(undefined);
   const [isMobile, setIsMobile] = useState(() => {
     if (typeof window === "undefined") return false;
     return window.innerWidth <= 768;
@@ -269,6 +288,7 @@ export function FileViewer({ rootPath, onFileOperationComplete, editStore, onFil
     && supportsLineSelection(ext);
 
   const updateSelection = useCallback(() => {
+    selectedStartLineRef.current = undefined;
     if (!file || !onSelectionChange || editSession) {
       return;
     }
@@ -300,6 +320,7 @@ export function FileViewer({ rootPath, onFileOperationComplete, editStore, onFil
       }
       const startLine = countLineAtOffset(file.content, offsets.start);
       const endLine = countLineAtOffset(file.content, Math.max(offsets.start, offsets.end - 1));
+      selectedStartLineRef.current = startLine;
       onSelectionChange({
         filePath: file.path,
         text,
@@ -313,6 +334,10 @@ export function FileViewer({ rootPath, onFileOperationComplete, editStore, onFil
       text,
     });
   }, [file, onSelectionChange, lineSelectionEnabled, usesMarkdownViewer, editSession]);
+
+  useEffect(() => {
+    selectedStartLineRef.current = undefined;
+  }, [fileScrollKey, editSession]);
 
   useEffect(() => {
     if (!onSelectionChange) {
@@ -358,6 +383,31 @@ export function FileViewer({ rootPath, onFileOperationComplete, editStore, onFil
       setIsDownloading(false);
     }
   }, [file, isDownloading, showToast, t]);
+
+  const handleOpenInIDEA = useCallback(async (target?: { path?: string; line?: number; column?: number }) => {
+    if (!file?.path || !onOpenInIDEA || openingInIDEA) {
+      return;
+    }
+    const targetPath = target?.path || file.path;
+    const selectedLine = target?.path ? undefined : selectedStartLineRef.current;
+    const targetLine = target?.line ?? selectedLine ?? (target?.path ? undefined : file.targetLine);
+    const targetColumn = target?.column ?? (selectedLine || target?.path ? undefined : file.targetColumn);
+    try {
+      setOpeningInIDEA(true);
+      await onOpenInIDEA({
+        root: file.root,
+        path: targetPath,
+        line: targetLine,
+        column: targetColumn,
+      });
+      showToast(t("fileViewer.openInIDEAOpened"), true);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : t("fileViewer.openInIDEAFailed");
+      showToast(message, false);
+    } finally {
+      setOpeningInIDEA(false);
+    }
+  }, [file, onOpenInIDEA, openingInIDEA, showToast, t]);
 
   if (!file) {
     return (
@@ -503,10 +553,38 @@ export function FileViewer({ rootPath, onFileOperationComplete, editStore, onFil
             </div>
           )}
         </div>
-          <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: "2px", minWidth: 0, flexShrink: 0 }}>
+          <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: "4px", minWidth: 0, flexShrink: 0 }}>
             <div style={{ fontSize: "11px", color: "var(--text-secondary)", marginLeft: "6px", flexShrink: 0, opacity: 0.7 }}>{(file.size / 1024).toFixed(1)} KB</div>
             <span className="file-editor-actions" ref={setEditorActions} />
-            {!editSession && <FileViewerMenu key={editKey} root={file.root || ""} rootPath={rootPath} path={file.path} downloading={isDownloading} onDownload={() => { void handleDownload(); }} onEdit={canEdit ? () => { void editStore.open(file.root!, file.path); } : undefined} onComplete={onFileOperationComplete} />}
+            {!editSession && onOpenInIDEA && !isNativeShellRuntime() && (
+              <button
+                type="button"
+                disabled={openingInIDEA}
+                onClick={() => { void handleOpenInIDEA(); }}
+                aria-label={t("fileViewer.openInIDEA")}
+                title={t("fileViewer.openInIDEA")}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: "4px",
+                  height: "24px",
+                  padding: "0 8px",
+                  borderRadius: "6px",
+                  border: "1px solid var(--border-color)",
+                  background: "transparent",
+                  color: "var(--text-secondary)",
+                  fontSize: "11px",
+                  fontWeight: 500,
+                  cursor: openingInIDEA ? "wait" : "pointer",
+                  opacity: openingInIDEA ? 0.6 : 1,
+                  flexShrink: 0,
+                }}
+              >
+                <IDEALaunchIcon size={12} />
+                <span>IDEA</span>
+              </button>
+            )}
+            {!editSession && <FileViewerMenu key={editKey} root={file.root || ""} rootPath={rootPath} path={file.path} downloading={isDownloading} onDownload={() => { void handleDownload(); }} onOpenInIDEA={onOpenInIDEA ? () => { void handleOpenInIDEA(); } : undefined} onEdit={canEdit ? () => { void editStore.open(file.root!, file.path); } : undefined} onComplete={onFileOperationComplete} />}
           </div>
       </header>
 
@@ -534,6 +612,7 @@ export function FileViewer({ rootPath, onFileOperationComplete, editStore, onFil
                 currentPath={file.path}
                 root={file.root}
                 onFileClick={onFileClick}
+                onOpenInIDEA={onOpenInIDEA && !isNativeShellRuntime() ? (targetPath) => { void handleOpenInIDEA({ path: targetPath }); } : undefined}
                 targetLine={file.targetLine}
                 contentRef={contentRootRef}
                 scrollContainerRef={scrollRef}

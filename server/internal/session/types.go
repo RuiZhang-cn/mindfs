@@ -1,6 +1,7 @@
 package session
 
 import (
+	"regexp"
 	"strings"
 	"time"
 
@@ -52,19 +53,34 @@ type Exchange struct {
 }
 
 type ExchangeAux struct {
-	Seq       int                       `json:"seq"`
-	Line      int                       `json:"line"`
-	ToolCall  *agenttypes.ToolCall      `json:"toolcall,omitempty"`
-	Thought   string                    `json:"thought,omitempty"`
-	ThoughtID string                    `json:"thought_id,omitempty"`
-	Todo      *agenttypes.TodoUpdate    `json:"todo,omitempty"`
-	Plan      *agenttypes.PlanUpdate    `json:"plan,omitempty"`
-	Compact   *agenttypes.CompactNotice `json:"compact,omitempty"`
+	Seq       int                            `json:"seq"`
+	Line      int                            `json:"line"`
+	ToolCall  *agenttypes.ToolCall           `json:"toolcall,omitempty"`
+	Thought   string                         `json:"thought,omitempty"`
+	ThoughtID string                         `json:"thought_id,omitempty"`
+	Todo      *agenttypes.TodoUpdate         `json:"todo,omitempty"`
+	Plan      *agenttypes.PlanUpdate         `json:"plan,omitempty"`
+	Compact   *agenttypes.CompactNotice      `json:"compact,omitempty"`
+	Steer     *agenttypes.SteeredUserMessage `json:"steer,omitempty"`
+}
+
+const maxCompactedThoughtBytes = 32 * 1024
+
+func truncateThoughtUTF8(text string, maxBytes int) string {
+	truncatedText, _, truncated := truncateStringBytes(text, maxBytes)
+	if !truncated {
+		return truncatedText
+	}
+	return truncatedText + "\n...(truncated)"
 }
 
 func CompactExchangeAux(aux ExchangeAux) (ExchangeAux, bool) {
 	if aux.ToolCall == nil {
-		if aux.Todo != nil || aux.Plan != nil || aux.Compact != nil {
+		if strings.TrimSpace(aux.Thought) != "" {
+			aux.Thought = truncateThoughtUTF8(aux.Thought, maxCompactedThoughtBytes)
+			return aux, true
+		}
+		if aux.Todo != nil || aux.Plan != nil || aux.Compact != nil || aux.Steer != nil {
 			return aux, true
 		}
 		return ExchangeAux{}, false
@@ -77,6 +93,10 @@ func CompactExchangeAux(aux ExchangeAux) (ExchangeAux, bool) {
 }
 
 func CompactToolCall(toolCall agenttypes.ToolCall) agenttypes.ToolCall {
+	hasDetails := toolCallHasExpandableDetails(toolCall)
+	if durationMs, ok := extractToolCallDurationMs(toolCall); ok {
+		toolCall.Meta = withToolCallDurationMs(toolCall.Meta, durationMs)
+	}
 	preserveContent := PreserveToolCallContent(toolCall.Kind)
 	switch {
 	case preserveContent:
@@ -88,25 +108,143 @@ func CompactToolCall(toolCall agenttypes.ToolCall) agenttypes.ToolCall {
 	if !preserveContent {
 		toolCall.Meta = compactToolCallMeta(toolCall.Meta)
 	}
+	if !hasDetails && IsTerminalToolCallStatus(toolCall.Status) {
+		toolCall.Meta = markToolCallNoDetails(toolCall.Meta)
+	}
 	return toolCall
 }
+
+var createdCompletedAtRe = regexp.MustCompile(`(?m)Created At:\s*([^\r\n]+)\r?\nCompleted At:\s*([^\r\n]+)`)
+
+func extractToolCallDurationMs(toolCall agenttypes.ToolCall) (int64, bool) {
+	if toolCall.Meta != nil {
+		if rawDur, exists := toolCall.Meta["durationMs"]; exists && rawDur != nil {
+			return 0, false
+		}
+	}
+	for _, item := range toolCall.Content {
+		if item.Type == "text" && item.Text != "" {
+			if ms, ok := parseCreatedCompletedDurationMs(item.Text); ok {
+				return ms, true
+			}
+		}
+	}
+	if toolCall.Meta != nil {
+		if out, ok := toolCall.Meta["output"].(string); ok && out != "" {
+			if ms, ok := parseCreatedCompletedDurationMs(out); ok {
+				return ms, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func parseCreatedCompletedDurationMs(text string) (int64, bool) {
+	match := createdCompletedAtRe.FindStringSubmatch(text)
+	if len(match) < 3 {
+		return 0, false
+	}
+	created, err1 := time.Parse(time.RFC3339Nano, strings.TrimSpace(match[1]))
+	completed, err2 := time.Parse(time.RFC3339Nano, strings.TrimSpace(match[2]))
+	if err1 != nil || err2 != nil || completed.Before(created) {
+		return 0, false
+	}
+	return completed.Sub(created).Milliseconds(), true
+}
+
+func withToolCallDurationMs(meta map[string]any, durationMs int64) map[string]any {
+	out := make(map[string]any, len(meta)+1)
+	for key, value := range meta {
+		out[key] = value
+	}
+	out["durationMs"] = durationMs
+	return out
+}
+
+const maxCompactedInputMetaBytes = 1024
 
 func compactToolCallMeta(meta map[string]any) map[string]any {
 	if len(meta) == 0 {
 		return meta
 	}
-	out := make(map[string]any, len(meta))
+	out := make(map[string]any, len(meta)+1)
+	compactedInput := false
+	keptInput := false
+	incomingCompacted, _ := meta["inputCompacted"].(bool)
 	for key, value := range meta {
 		switch key {
-		case "output":
+		case "output", "inputCompacted":
 			continue
+		case "input":
+			if s, ok := value.(string); ok && len(s) > maxCompactedInputMetaBytes {
+				compactedInput = true
+				continue
+			}
+			keptInput = true
+			out[key] = value
 		default:
 			out[key] = value
 		}
 	}
+	if !keptInput && (compactedInput || incomingCompacted) {
+		out["inputCompacted"] = true
+	}
 	if len(out) == 0 {
 		return nil
 	}
+	return out
+}
+
+func toolCallHasExpandableDetails(toolCall agenttypes.ToolCall) bool {
+	if len(toolCall.Content) > 0 || len(toolCall.Locations) > 0 {
+		return true
+	}
+	if compacted, ok := toolCall.Meta["inputCompacted"].(bool); ok && compacted {
+		return true
+	}
+	for _, key := range []string{"input", "output", "command", "prompt", "error", "questions"} {
+		if metaHasNonEmptyValue(toolCall.Meta, key) {
+			return true
+		}
+	}
+	return false
+}
+
+func metaHasNonEmptyValue(meta map[string]any, key string) bool {
+	if len(meta) == 0 {
+		return false
+	}
+	raw, exists := meta[key]
+	if !exists || raw == nil {
+		return false
+	}
+	switch v := raw.(type) {
+	case string:
+		return strings.TrimSpace(v) != ""
+	case []any:
+		return len(v) > 0
+	case map[string]any:
+		return len(v) > 0
+	default:
+		return true
+	}
+}
+
+func IsTerminalToolCallStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "complete", "completed", "success", "failed", "error", "cancelled":
+		return true
+	default:
+		return false
+	}
+}
+
+func markToolCallNoDetails(meta map[string]any) map[string]any {
+	out := make(map[string]any, len(meta)+1)
+	for key, value := range meta {
+		out[key] = value
+	}
+	out["noDetails"] = true
 	return out
 }
 

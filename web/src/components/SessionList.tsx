@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { AgentIcon } from "./AgentIcon";
 import { PinIcon } from "./PinIcon";
 import { ModeIcon } from "./ModeIcon";
-import { rootBadgeButtonStyle, rootBadgeStyle } from "./rootBadgeStyle";
+import { rootBadgeButtonStyle } from "./rootBadgeStyle";
 import { useI18n, type Locale } from "../i18n";
 import { copyText } from "../services/clipboard";
 import { reportError } from "../services/error";
@@ -1470,6 +1470,8 @@ function SessionCard({
             {isSubagent ? (
               isForkSession ? (
                 <ForkSessionIcon />
+              ) : session.task_id ? (
+                <ModeIcon type="task" size={14} />
               ) : (
                 <SubSessionIcon />
               )

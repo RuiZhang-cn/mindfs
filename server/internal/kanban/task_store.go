@@ -54,6 +54,98 @@ func taskDBPath(root fs.RootInfo) (string, error) {
 	return filepath.Join(meta, filepath.FromSlash(taskDBMetaPath)), nil
 }
 
+func taskDBExists(root fs.RootInfo) bool {
+	meta := strings.TrimSpace(root.MetaDir())
+	if meta == "" {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(meta, filepath.FromSlash(taskDBMetaPath)))
+	return err == nil && !info.IsDir()
+}
+
+func (s *TaskStore) hasMigration(ctx context.Context, name string) (bool, error) {
+	if _, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS kanban_migrations (name TEXT PRIMARY KEY, applied_at TEXT NOT NULL)`); err != nil {
+		return false, err
+	}
+	var count int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM kanban_migrations WHERE name = ?`, strings.TrimSpace(name)).Scan(&count); err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
+func (s *TaskStore) markMigrationApplied(ctx context.Context, name string) error {
+	_, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO kanban_migrations (name, applied_at) VALUES (?, ?)`, strings.TrimSpace(name), s.now().UTC().Format(time.RFC3339Nano))
+	return err
+}
+
+func (s *TaskStore) listLegacyTaskSessionRecords(ctx context.Context) ([]LegacyTaskSessionRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT t.id, t.task_number, t.task_template_name, t.group_id, COALESCE(g.session_key, ''), t.main_session_key FROM tasks t LEFT JOIN task_groups g ON g.id = t.group_id ORDER BY t.created_at ASC, t.id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	records := []LegacyTaskSessionRecord{}
+	byID := map[string]int{}
+	seenSession := map[string]map[string]bool{}
+	for rows.Next() {
+		var rec LegacyTaskSessionRecord
+		var mainKey string
+		if err := rows.Scan(&rec.TaskID, &rec.TaskNumber, &rec.TaskTemplateName, &rec.GroupID, &rec.ParentSessionKey, &mainKey); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rec.GroupID = strings.TrimSpace(rec.GroupID)
+		rec.ParentSessionKey = strings.TrimSpace(rec.ParentSessionKey)
+		seenSession[rec.TaskID] = map[string]bool{}
+		if mainKey = strings.TrimSpace(mainKey); mainKey != "" {
+			rec.SessionKeys = append(rec.SessionKeys, mainKey)
+			seenSession[rec.TaskID][mainKey] = true
+		}
+		byID[rec.TaskID] = len(records)
+		records = append(records, rec)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if len(records) == 0 {
+		return records, nil
+	}
+
+	runRows, err := s.db.QueryContext(ctx, `SELECT task_id, stage_index, input, session_key FROM stage_runs ORDER BY created_at ASC, id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer runRows.Close()
+	for runRows.Next() {
+		var taskID, input, sessionKey string
+		var stageIndex int
+		if err := runRows.Scan(&taskID, &stageIndex, &input, &sessionKey); err != nil {
+			return nil, err
+		}
+		idx, ok := byID[taskID]
+		if !ok {
+			continue
+		}
+		if stageIndex == 0 {
+			if trimmed := strings.TrimSpace(input); trimmed != "" {
+				records[idx].InitialInput = trimmed
+			}
+		}
+		if sessionKey = strings.TrimSpace(sessionKey); sessionKey != "" && !seenSession[taskID][sessionKey] {
+			seenSession[taskID][sessionKey] = true
+			records[idx].SessionKeys = append(records[idx].SessionKeys, sessionKey)
+		}
+	}
+	if err := runRows.Err(); err != nil {
+		return nil, err
+	}
+	return records, nil
+}
+
 func (s *TaskStore) Close() error {
 	if s == nil || s.db == nil {
 		return nil

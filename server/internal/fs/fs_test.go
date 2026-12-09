@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -550,5 +551,35 @@ func TestRootInfoReadFileFullRejectsFilesLargerThanLimit(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "too large") {
 		t.Fatalf("ReadFile error = %v, want too large", err)
+	}
+}
+
+func TestNormalizeWindowsLeadingSlash(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{in: "/C:/xiangmu/a.java", want: "C:/xiangmu/a.java"},
+		{in: "/c:/xiangmu/a.java", want: "c:/xiangmu/a.java"},
+		{in: `/C:\xiangmu\a.java`, want: `C:\xiangmu\a.java`},
+		{in: "/C:", want: "C:"},
+		{in: "/Users/alice/a.java", want: "/Users/alice/a.java"},
+		{in: "docs/README.md", want: "docs/README.md"},
+	}
+	for _, tc := range cases {
+		if got := NormalizeWindowsLeadingSlash(tc.in); got != tc.want {
+			t.Fatalf("NormalizeWindowsLeadingSlash(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	if runtime.GOOS == "windows" {
+		root := NewRootInfo("boot", "boot", `C:\xiangmu\road-transport-boot`)
+		got, err := root.NormalizePath("/C:/xiangmu/road-transport-boot/src/Main.java#L10-L20")
+		if err != nil {
+			t.Fatalf("NormalizePath returned error: %v", err)
+		}
+		if got != "src/Main.java" {
+			t.Fatalf("NormalizePath = %q, want %q", got, "src/Main.java")
+		}
 	}
 }

@@ -277,7 +277,8 @@ func (s *Service) executeManagedTurn(ctx context.Context, store *TaskStore, t Ta
 		}
 	}
 	stage := tmpl.Stages[index].Snapshot
-	prompt := BuildAgentPrompt(stage.PromptTemplate, s.promptValues(ctx, store, t, tmpl, stage, run))
+	values := s.promptValues(ctx, store, t, tmpl, stage, run)
+	prompt := BuildAgentPrompt(stage.PromptTemplate, values)
 	basePrompt := prompt
 	workflow := "Read mindfs -orchestration for CLI usage. Report with -from-task; set completed: true when the current stage is complete."
 	prompt += "\n\n" + workflow
@@ -319,7 +320,16 @@ func (s *Service) executeManagedTurn(ctx context.Context, store *TaskStore, t Ta
 	for _, m := range inbox {
 		prompt += "\n\n## 父会话消息\n" + taskEventText(m)
 	}
-	exec := AgentStageExecution{RootID: t.RootID, RuntimeRootPath: t.WorktreePath, Task: t, Stage: stage, Run: run, Prompt: prompt}
+	exec := AgentStageExecution{
+		RootID:           t.RootID,
+		RuntimeRootPath:  t.WorktreePath,
+		ParentSessionKey: strings.TrimSpace(g.SessionKey),
+		TaskInput:        resolveExecutionTaskInput(values, run),
+		Task:             t,
+		Stage:            stage,
+		Run:              run,
+		Prompt:           prompt,
+	}
 	// Session creation is serialized with task edits; agent execution is not.
 	key := t.MainSessionKey
 	if !messageTurn {

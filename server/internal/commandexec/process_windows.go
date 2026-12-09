@@ -348,6 +348,10 @@ func (p *platformProcess) KillTree() error {
 		return nil
 	}
 	kill := exec.Command("taskkill", "/PID", strconv.FormatUint(uint64(p.pi.ProcessId), 10), "/T", "/F")
+	kill.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: windows.CREATE_NO_WINDOW,
+	}
 	if err := kill.Run(); err == nil {
 		return nil
 	}

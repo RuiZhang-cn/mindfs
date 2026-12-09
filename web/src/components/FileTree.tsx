@@ -27,6 +27,8 @@ import { SymlinkBadge } from "./SymlinkBadge";
 import { RelayLocalServicesDialog } from "./RelayLocalServicesDialog";
 import { ConfigTransferDialog } from "./ConfigTransferDialog";
 import { FileTreeMenu } from "./FileTreeMenu";
+import { restartMindFS } from "../services/agents";
+import { fetchUpdateState } from "../services/update";
 import type { ProjectSessionView } from "../hooks/useProjectSessionView";
 import { fetchAgentCatalog, fetchAgents, type AgentStatus } from "../services/agents";
 import {
@@ -1521,6 +1523,34 @@ export function FileTree({
   const [isSortMenuOpen, setIsSortMenuOpen] = React.useState(false);
   const [sessionNamingOpen, setSessionNamingOpen] = React.useState(false);
   const [configTransferOpen, setConfigTransferOpen] = React.useState(false);
+  const [mindfsRestarting, setMindfsRestarting] = React.useState(false);
+  const restartMindfs = React.useCallback(async () => {
+    if (mindfsRestarting) return;
+    if (!window.confirm(t("fileTree.menu.restartMindfsConfirm"))) return;
+    setIsMenuOpen(false);
+    setMindfsRestarting(true);
+    try {
+      await restartMindFS();
+    } catch (error) {
+      setMindfsRestarting(false);
+      window.alert(t("fileTree.menu.restartMindfsFailed", { message: error instanceof Error ? error.message : String(error) }));
+      return;
+    }
+    // Old process exits ~0.5s after responding and the new one starts ~1s later;
+    // wait past that window, then reload once the service answers again.
+    const sleep = (ms: number) => new Promise((resolve) => window.setTimeout(resolve, ms));
+    await sleep(3000);
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      try {
+        await fetchUpdateState();
+        window.location.reload();
+        return;
+      } catch {
+        await sleep(1000);
+      }
+    }
+    window.location.reload();
+  }, [mindfsRestarting, t]);
   const [sessionNamingAgents, setSessionNamingAgents] = React.useState<AgentStatus[]>([]);
   const [sessionNamingAgent, setSessionNamingAgent] = React.useState("");
   const [sessionNamingModel, setSessionNamingModel] = React.useState("");
@@ -3637,6 +3667,34 @@ export function FileTree({
                   <span>{t("onboarding.menu")}</span>
                 </button>
               ) : null}
+              <button
+                type="button"
+                data-menu-action="restart"
+                disabled={mindfsRestarting}
+                onClick={() => { void restartMindfs(); }}
+                style={{
+                  ...fileTreeMenuButtonStyle,
+                  opacity: mindfsRestarting ? 0.6 : 1,
+                  cursor: mindfsRestarting ? "default" : "pointer",
+                }}
+              >
+                <svg
+                  width="14"
+                  height="14"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.6"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                  style={{ flexShrink: 0 }}
+                >
+                  <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                  <path d="M21 3v6h-6" />
+                </svg>
+                <span>{t(mindfsRestarting ? "fileTree.menu.restartMindfsRestarting" : "fileTree.menu.restartMindfs")}</span>
+              </button>
               <button
                 type="button"
                 data-menu-category="files"
