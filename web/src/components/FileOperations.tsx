@@ -1,15 +1,23 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useI18n } from "../i18n";
 import { protectedJSON, ProtectedAPIError } from "../services/api";
 import { appURL } from "../services/base";
+import { copyText } from "../services/clipboard";
 import { reportError } from "../services/error";
+import { resolveCopyableFilePaths } from "../services/filePathCopy";
 import { renderToolIcon } from "./stream/ToolCallCard";
 import { LocalPanel, type LocalDirBrowserState } from "./ProjectAddPopover";
 
-export function FileMenuIcon({ action }: { action: "download" | "edit" | "delete" | "rename" | "move" }) {
+export function FileMenuIcon({ action }: { action: "download" | "edit" | "delete" | "rename" | "move" | "copy" }) {
   let icon: React.ReactNode;
   if (action === "edit") {
     icon = renderToolIcon("edit");
+  } else if (action === "copy") {
+    icon = <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flexShrink: 0 }}>
+      <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+    </svg>;
   } else if (action === "delete") {
     icon = <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flexShrink: 0 }}>
       <polyline points="3 6 5 6 21 6" />
@@ -35,6 +43,235 @@ export const fileMenuItemStyle: React.CSSProperties = {
   borderRadius: 8, padding: "8px 10px", textAlign: "left", cursor: "pointer", fontSize: 12,
   display: "flex", alignItems: "center", gap: 8,
 };
+
+export function FileCopyPathItems({
+  rootPath,
+  path,
+  isRoot = false,
+  onCopied,
+  onCopyError,
+}: {
+  rootPath?: string | null;
+  path?: string | null;
+  isRoot?: boolean;
+  onCopied?: (message: string, kind: "absolute" | "relative", value: string) => void;
+  onCopyError?: (message: string) => void;
+}) {
+  const { t } = useI18n();
+  const { absolutePath, relativePath } = resolveCopyableFilePaths({ rootPath, path, isRoot });
+  if (!absolutePath && !relativePath) {
+    return null;
+  }
+  const handleCopy = async (kind: "absolute" | "relative", value: string) => {
+    try {
+      await copyText(value);
+      onCopied?.(
+        t(kind === "absolute" ? "fileOperation.copiedAbsolutePath" : "fileOperation.copiedRelativePath"),
+        kind,
+        value,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : t("clipboard.copyFailed");
+      if (onCopyError) {
+        onCopyError(msg);
+      } else {
+        reportError("clipboard.write_failed", msg);
+      }
+    }
+  };
+  return <>
+    {absolutePath && (
+      <button
+        type="button"
+        role="menuitem"
+        style={fileMenuItemStyle}
+        onClick={(event) => {
+          event.stopPropagation();
+          void handleCopy("absolute", absolutePath);
+        }}
+      >
+        <FileMenuIcon action="copy" />
+        <span>{t("fileOperation.copyAbsolutePath")}</span>
+      </button>
+    )}
+    {relativePath && (
+      <button
+        type="button"
+        role="menuitem"
+        style={fileMenuItemStyle}
+        onClick={(event) => {
+          event.stopPropagation();
+          void handleCopy("relative", relativePath);
+        }}
+      >
+        <FileMenuIcon action="copy" />
+        <span>{t("fileOperation.copyRelativePath")}</span>
+      </button>
+    )}
+  </>;
+}
+
+export type FilePathContextMenuTarget = {
+  x: number;
+  y: number;
+  rootPath?: string | null;
+  path?: string | null;
+  isRoot?: boolean;
+};
+
+export function FilePathContextMenu({
+  target,
+  onClose,
+  onCopied,
+  onCopyError,
+}: {
+  target: FilePathContextMenuTarget | null;
+  onClose: () => void;
+  onCopied?: (message: string) => void;
+  onCopyError?: (message: string) => void;
+}) {
+  const menuRef = useRef<HTMLDivElement>(null);
+  const [coords, setCoords] = useState<{ left: number; top: number } | null>(null);
+  const copyable = target ? resolveCopyableFilePaths(target) : null;
+  const hasCopyable = Boolean(copyable?.absolutePath || copyable?.relativePath);
+
+  useLayoutEffect(() => {
+    if (!target || !hasCopyable) {
+      setCoords(null);
+      return;
+    }
+    const el = menuRef.current;
+    if (!el) {
+      return;
+    }
+    const rect = el.getBoundingClientRect();
+    const left = Math.max(8, Math.min(target.x, window.innerWidth - rect.width - 8));
+    const top = Math.max(8, Math.min(target.y, window.innerHeight - rect.height - 8));
+    setCoords({ left, top });
+  }, [target, hasCopyable]);
+
+  useEffect(() => {
+    if (!target || !hasCopyable) {
+      return;
+    }
+    const handlePointerDown = (event: PointerEvent) => {
+      if (!menuRef.current?.contains(event.target as Node)) {
+        onClose();
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        onClose();
+      }
+    };
+    const handleDismiss = () => {
+      onClose();
+    };
+    document.addEventListener("pointerdown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    window.addEventListener("scroll", handleDismiss, true);
+    window.addEventListener("resize", handleDismiss);
+    return () => {
+      document.removeEventListener("pointerdown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("scroll", handleDismiss, true);
+      window.removeEventListener("resize", handleDismiss);
+    };
+  }, [target, hasCopyable, onClose]);
+
+  if (!target || !hasCopyable || typeof document === "undefined" || !document.body) {
+    return null;
+  }
+
+  return createPortal(
+    <div
+      ref={menuRef}
+      role="menu"
+      data-testid="file-path-context-menu"
+      onContextMenu={(event) => event.preventDefault()}
+      style={{
+        position: "fixed",
+        left: coords ? coords.left : target.x,
+        top: coords ? coords.top : target.y,
+        minWidth: 168,
+        padding: 6,
+        borderRadius: 10,
+        border: "1px solid var(--border-color)",
+        background: "var(--menu-bg)",
+        boxShadow: "0 12px 30px rgba(15, 23, 42, 0.14)",
+        zIndex: 10000,
+      }}
+    >
+      <FileCopyPathItems
+        rootPath={target.rootPath}
+        path={target.path}
+        isRoot={target.isRoot}
+        onCopied={(msg) => {
+          onClose();
+          onCopied?.(msg);
+        }}
+        onCopyError={(msg) => {
+          onClose();
+          onCopyError?.(msg);
+        }}
+      />
+    </div>,
+    document.body,
+  );
+}
+
+export function useCopyPathToast() {
+  const [toast, setToast] = useState<{ msg: string; ok: boolean } | null>(null);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+      }
+    };
+  }, []);
+
+  const showCopyToast = useCallback((msg: string, ok = true) => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+    }
+    setToast({ msg, ok });
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      setToast(null);
+    }, 2200);
+  }, []);
+
+  const toastElement = toast && typeof document !== "undefined" && document.body
+    ? createPortal(
+      <div
+        role="status"
+        style={{
+          position: "fixed",
+          bottom: "24px",
+          left: "50%",
+          transform: "translateX(-50%)",
+          background: toast.ok ? "rgba(34,197,94,0.92)" : "rgba(239,68,68,0.92)",
+          color: "#fff",
+          padding: "10px 20px",
+          borderRadius: "8px",
+          fontSize: "14px",
+          fontWeight: 500,
+          zIndex: 10001,
+          pointerEvents: "none",
+          boxShadow: "0 4px 12px rgba(0,0,0,0.2)",
+          whiteSpace: "nowrap",
+        }}
+      >
+        {toast.msg}
+      </div>,
+      document.body,
+    )
+    : null;
+
+  return { toastElement, showCopyToast };
+}
 
 export function FileOperationItems({ root, path, onComplete, onMove }: {
   root: string; path: string; onComplete: () => void | Promise<void>; onMove: () => void;

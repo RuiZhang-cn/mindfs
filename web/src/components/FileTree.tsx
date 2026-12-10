@@ -27,6 +27,8 @@ import { SymlinkBadge } from "./SymlinkBadge";
 import { RelayLocalServicesDialog } from "./RelayLocalServicesDialog";
 import { ConfigTransferDialog } from "./ConfigTransferDialog";
 import { FileTreeMenu } from "./FileTreeMenu";
+import { FilePathContextMenu, useCopyPathToast, type FilePathContextMenuTarget } from "./FileOperations";
+import { resolveCopyableFilePaths } from "../services/filePathCopy";
 import { restartMindFS } from "../services/agents";
 import { fetchUpdateState } from "../services/update";
 import type { ProjectSessionView } from "../hooks/useProjectSessionView";
@@ -1495,6 +1497,17 @@ export function FileTree({
     return key ? t(key) : t("directory.defaultSort");
   }, [t]);
   const expandedSet = new Set(expanded);
+  const rootPathByRootId = React.useMemo(() => {
+    const next: Record<string, string> = {};
+    for (const item of entries) {
+      if (item.is_root && item.path && item.root_path) {
+        next[item.path] = item.root_path;
+      }
+    }
+    return next;
+  }, [entries]);
+  const { toastElement: copyToastElement, showCopyToast } = useCopyPathToast();
+  const [contextMenuTarget, setContextMenuTarget] = React.useState<FilePathContextMenuTarget | null>(null);
   const [isMenuOpen, setIsMenuOpen] = React.useState(false);
   const [projectTreeTab, setProjectTreeTab] = React.useState<ProjectTreeTab>(() => {
     if (typeof window === "undefined") {
@@ -2884,6 +2897,12 @@ export function FileTree({
       {sortDirectoryEntries(visibleEntries(items, depth), sortMode).map((entry) => {
         const isManagedRootNode = entry.is_root === true;
         const entryRoot = isManagedRootNode ? entry.path : branchRoot;
+        const entryRootPath = (isManagedRootNode ? entry.root_path : undefined) || rootPathByRootId[entryRoot] || "";
+        const copyablePaths = resolveCopyableFilePaths({
+          rootPath: entryRootPath,
+          path: entry.path,
+          isRoot: isManagedRootNode,
+        });
         const expandedKey = isManagedRootNode ? entry.path : `${entryRoot}:${entry.path}`;
         const isOpen = expandedSet.has(expandedKey);
 
@@ -2940,6 +2959,21 @@ export function FileTree({
             <button
               type="button"
               onClick={handleEntryClick}
+              title={copyablePaths.absolutePath || copyablePaths.relativePath || entry.name}
+              onContextMenu={(event) => {
+                if (!copyablePaths.absolutePath && !copyablePaths.relativePath) {
+                  return;
+                }
+                event.preventDefault();
+                event.stopPropagation();
+                setContextMenuTarget({
+                  x: event.clientX,
+                  y: event.clientY,
+                  rootPath: entryRootPath,
+                  path: entry.path,
+                  isRoot: isManagedRootNode,
+                });
+              }}
               style={{
                 border: "none",
                 background: isSelected ? "var(--selection-bg)" : "transparent",
@@ -4869,6 +4903,13 @@ export function FileTree({
           50% { opacity: 0.18; box-shadow: 0 0 0 4px rgba(37,99,235,0.08); }
         }
       `}</style>
+      <FilePathContextMenu
+        target={contextMenuTarget}
+        onClose={() => setContextMenuTarget(null)}
+        onCopied={(msg) => showCopyToast(msg, true)}
+        onCopyError={(msg) => showCopyToast(msg, false)}
+      />
+      {copyToastElement}
     </div>
   );
 }

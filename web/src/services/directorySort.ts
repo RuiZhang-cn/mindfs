@@ -4,6 +4,7 @@ export type FileEntry = {
   is_dir: boolean;
   is_symlink?: boolean;
   is_root?: boolean;
+  root_path?: string;
   size?: number;
   mtime?: string;
 };

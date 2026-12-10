@@ -16,7 +16,7 @@ import { fetchFile, getStreamingFileURL } from "../services/file";
 import { MAX_FULL_PREVIEW_BYTES, shouldAutoLoadMarkdown } from "../services/filePreview";
 import { FileEditStore, fileEditKey, MAX_EDITABLE_FILE_BYTES } from "../services/fileEditing";
 import { FileEditor } from "./FileEditor";
-import { FileOperationItems, FileMenuIcon, fileMenuItemStyle, MoreMenuButton, moreMenuPopoverStyle, menuOverlayStyle, MoveFilePopover } from "./FileOperations";
+import { FileCopyPathItems, FileOperationItems, FileMenuIcon, fileMenuItemStyle, MoreMenuButton, moreMenuPopoverStyle, menuOverlayStyle, MoveFilePopover } from "./FileOperations";
 
 function IDEALaunchIcon({ size = 14 }: { size?: number }) {
   return (
@@ -28,9 +28,10 @@ function IDEALaunchIcon({ size = 14 }: { size?: number }) {
   );
 }
 
-function FileViewerMenu({ root, rootPath, path, downloading, onDownload, onOpenInIDEA, onEdit, onComplete }: {
+function FileViewerMenu({ root, rootPath, path, downloading, onDownload, onOpenInIDEA, onEdit, onComplete, onCopyToast }: {
   root: string; rootPath?: string; path: string; downloading: boolean; onDownload: () => void;
   onOpenInIDEA?: () => void; onEdit?: () => void; onComplete?: () => void | Promise<void>;
+  onCopyToast?: (msg: string, ok: boolean) => void;
 }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
@@ -48,6 +49,12 @@ function FileViewerMenu({ root, rootPath, path, downloading, onDownload, onOpenI
       {onOpenInIDEA && !isNativeShellRuntime() && <button type="button" role="menuitem" style={fileMenuItemStyle} onClick={() => { setOpen(false); onOpenInIDEA(); }}><span aria-hidden="true" style={{ width: 18, height: 18, display: "inline-flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}><IDEALaunchIcon size={14} /></span><span>{t("fileViewer.openInIDEA")}</span></button>}
       <button type="button" role="menuitem" style={fileMenuItemStyle} disabled={!root || downloading} onClick={() => { setOpen(false); onDownload(); }}><FileMenuIcon action="download" /><span>{t("fileOperation.download")}</span></button>
       {onEdit && <button type="button" role="menuitem" style={fileMenuItemStyle} onClick={() => { setOpen(false); onEdit(); }}><FileMenuIcon action="edit" /><span>{t("fileEditor.edit")}</span></button>}
+      <FileCopyPathItems
+        rootPath={rootPath}
+        path={path}
+        onCopied={(msg) => { setOpen(false); onCopyToast?.(msg, true); }}
+        onCopyError={(msg) => { setOpen(false); onCopyToast?.(msg, false); }}
+      />
       {root && !/^(?:\/|[A-Za-z]:)/.test(path) && <FileOperationItems root={root} path={path} onMove={() => { setOpen(false); setMoveOpen(true); }} onComplete={async () => { await onComplete?.(); setOpen(false); }} />}
     </div>}
     {moveOpen && <div style={menuOverlayStyle}><MoveFilePopover root={root} rootPath={rootPath} path={path} onComplete={async () => { setMoveOpen(false); await onComplete?.(); }} /></div>}
@@ -680,7 +687,7 @@ export function FileViewer({ rootPath, onFileOperationComplete, editStore, onFil
                 <span>IDEA</span>
               </button>
             )}
-            {!editSession && <FileViewerMenu key={editKey} root={file.root || ""} rootPath={rootPath} path={file.path} downloading={isDownloading} onDownload={() => { void handleDownload(); }} onOpenInIDEA={onOpenInIDEA ? () => { void handleOpenInIDEA(); } : undefined} onEdit={canEdit ? () => { void editStore.open(file.root!, file.path); } : undefined} onComplete={onFileOperationComplete} />}
+            {!editSession && <FileViewerMenu key={editKey} root={file.root || ""} rootPath={rootPath} path={file.path} downloading={isDownloading} onDownload={() => { void handleDownload(); }} onOpenInIDEA={onOpenInIDEA ? () => { void handleOpenInIDEA(); } : undefined} onEdit={canEdit ? () => { void editStore.open(file.root!, file.path); } : undefined} onComplete={onFileOperationComplete} onCopyToast={showToast} />}
           </div>
       </header>
 

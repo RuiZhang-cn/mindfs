@@ -1,5 +1,6 @@
 import React from "react";
-import { FileOperationItems, MoreMenuButton, moreMenuPopoverStyle, menuOverlayStyle, MoveFilePopover } from "./FileOperations";
+import { FileCopyPathItems, FileOperationItems, FilePathContextMenu, MoreMenuButton, moreMenuPopoverStyle, menuOverlayStyle, MoveFilePopover, useCopyPathToast, type FilePathContextMenuTarget } from "./FileOperations";
+import { resolveCopyableFilePaths } from "../services/filePathCopy";
 import { rootBadgeStyle } from "./rootBadgeStyle";
 import { SymlinkBadge } from "./SymlinkBadge";
 import {
@@ -462,6 +463,8 @@ export function DefaultListView({
   const [editingRoot, setEditingRoot] = React.useState(false);
   const [rootDraft, setRootDraft] = React.useState(root || "");
   const [rootRenaming, setRootRenaming] = React.useState(false);
+  const { toastElement, showCopyToast } = useCopyPathToast();
+  const [rowContextMenu, setRowContextMenu] = React.useState<FilePathContextMenuTarget | null>(null);
   const sortedEntries = React.useMemo(() => {
     const visibleEntries = showHiddenFiles
       ? entries
@@ -844,9 +847,49 @@ export function DefaultListView({
                     margin: "6px 4px",
                   }}
                 />
-                {!isRootView && root && path && <FileOperationItems key={`${root}:${path}`} root={root} path={path} onMove={() => { setIsMenuOpen(false); setMoveOpen(true); }} onComplete={async () => { await onFileOperationComplete?.(); setIsMenuOpen(false); }} />}
+                {!isRootView && root && path && (
+                  <>
+                    <FileCopyPathItems
+                      rootPath={rootPath}
+                      path={path}
+                      onCopied={(msg) => {
+                        setIsMenuOpen(false);
+                        showCopyToast(msg, true);
+                      }}
+                      onCopyError={(msg) => {
+                        setIsMenuOpen(false);
+                        showCopyToast(msg, false);
+                      }}
+                    />
+                    <FileOperationItems key={`${root}:${path}`} root={root} path={path} onMove={() => { setIsMenuOpen(false); setMoveOpen(true); }} onComplete={async () => { await onFileOperationComplete?.(); setIsMenuOpen(false); }} />
+                  </>
+                )}
                 {isRootView ? (
                   <>
+                    {root && rootPath ? (
+                      <>
+                        <FileCopyPathItems
+                          rootPath={rootPath}
+                          path=""
+                          isRoot
+                          onCopied={(msg) => {
+                            setIsMenuOpen(false);
+                            showCopyToast(msg, true);
+                          }}
+                          onCopyError={(msg) => {
+                            setIsMenuOpen(false);
+                            showCopyToast(msg, false);
+                          }}
+                        />
+                        <div
+                          style={{
+                            height: "1px",
+                            background: "var(--border-color)",
+                            margin: "6px 4px",
+                          }}
+                        />
+                      </>
+                    ) : null}
                     {isGitRepo && enableGitHistoryToggle ? (
                       <button
                         type="button"
@@ -1243,10 +1286,24 @@ export function DefaultListView({
                 width: "100%",
               }}
             >
-              {sortedEntries.map((entry) => (
+              {sortedEntries.map((entry) => {
+                const rowCopyable = resolveCopyableFilePaths({ rootPath, path: entry.path });
+                const hasRowCopy = Boolean(rowCopyable.absolutePath || rowCopyable.relativePath);
+                return (
                 <div
                   key={entry.path}
                   onClick={() => onItemClick?.(entry)}
+                  onContextMenu={(event) => {
+                    if (!hasRowCopy) return;
+                    event.preventDefault();
+                    event.stopPropagation();
+                    setRowContextMenu({
+                      x: event.clientX,
+                      y: event.clientY,
+                      rootPath,
+                      path: entry.path,
+                    });
+                  }}
                   style={{
                     background: "transparent",
                     border: "1px solid transparent",
@@ -1301,12 +1358,63 @@ export function DefaultListView({
                           : ""}
                     </div>
                   ) : null}
+                  {hasRowCopy ? (
+                    <button
+                      type="button"
+                      aria-label={t("fileOperation.menu")}
+                      title={t("fileOperation.menu")}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        const rect = event.currentTarget.getBoundingClientRect();
+                        setRowContextMenu({
+                          x: rect.right - 168,
+                          y: rect.bottom + 4,
+                          rootPath,
+                          path: entry.path,
+                        });
+                      }}
+                      style={{
+                        width: "26px",
+                        height: "26px",
+                        borderRadius: "6px",
+                        border: "none",
+                        background: "transparent",
+                        color: "var(--text-secondary)",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        cursor: "pointer",
+                        flexShrink: 0,
+                        padding: 0,
+                      }}
+                      onMouseEnter={(e) => {
+                        e.currentTarget.style.background = "rgba(0, 0, 0, 0.06)";
+                      }}
+                      onMouseLeave={(e) => {
+                        e.currentTarget.style.background = "transparent";
+                      }}
+                    >
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                        <circle cx="12" cy="5" r="1.8" />
+                        <circle cx="12" cy="12" r="1.8" />
+                        <circle cx="12" cy="19" r="1.8" />
+                      </svg>
+                    </button>
+                  ) : null}
                 </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         ) : null}
       </div>
+      <FilePathContextMenu
+        target={rowContextMenu}
+        onClose={() => setRowContextMenu(null)}
+        onCopied={(msg) => showCopyToast(msg, true)}
+        onCopyError={(msg) => showCopyToast(msg, false)}
+      />
+      {toastElement}
     </div>
   );
 }

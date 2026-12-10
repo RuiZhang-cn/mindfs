@@ -1242,6 +1242,7 @@ function mapManagedRootsToEntries(dirs: ManagedRootPayload[]): FileEntry[] {
     path: dir.id,
     is_dir: true,
     is_root: true,
+    root_path: typeof dir.root_path === "string" ? dir.root_path : undefined,
     size: typeof dir.size === "number" ? dir.size : undefined,
     mtime: typeof dir.mtime === "string" ? dir.mtime : undefined,
   }));
