@@ -2082,12 +2082,13 @@ func (h *HTTPHandler) handleFile(w http.ResponseWriter, r *http.Request) {
 func (h *HTTPHandler) handleGitStatus(w http.ResponseWriter, r *http.Request) {
 	rootID := strings.TrimSpace(r.URL.Query().Get("root"))
 	rootPath := strings.TrimSpace(r.URL.Query().Get("path"))
+	subrepo := strings.TrimSpace(r.URL.Query().Get("subrepo"))
 	if rootID == "" && rootPath == "" {
 		respondError(w, http.StatusBadRequest, errInvalidRequest("root or path required"))
 		return
 	}
 	uc := h.service()
-	out, err := uc.GetGitStatus(r.Context(), usecase.GitStatusInput{RootID: rootID, RootPath: rootPath})
+	out, err := uc.GetGitStatus(r.Context(), usecase.GitStatusInput{RootID: rootID, RootPath: rootPath, SubRepo: subrepo})
 	if err != nil {
 		respondError(w, http.StatusBadRequest, err)
 		return
@@ -2098,6 +2099,7 @@ func (h *HTTPHandler) handleGitStatus(w http.ResponseWriter, r *http.Request) {
 func (h *HTTPHandler) handleGitDiff(w http.ResponseWriter, r *http.Request) {
 	rootID := strings.TrimSpace(r.URL.Query().Get("root"))
 	repoPath := strings.TrimSpace(r.URL.Query().Get("repo_path"))
+	subrepo := strings.TrimSpace(r.URL.Query().Get("subrepo"))
 	path := strings.TrimSpace(r.URL.Query().Get("path"))
 	if rootID == "" {
 		respondError(w, http.StatusBadRequest, errInvalidRequest("root required"))
@@ -2111,6 +2113,7 @@ func (h *HTTPHandler) handleGitDiff(w http.ResponseWriter, r *http.Request) {
 	out, err := uc.GetGitDiff(r.Context(), usecase.GitDiffInput{
 		RootID:   rootID,
 		RepoPath: repoPath,
+		SubRepo:  subrepo,
 		Path:     path,
 	})
 	if err != nil {
@@ -2122,6 +2125,7 @@ func (h *HTTPHandler) handleGitDiff(w http.ResponseWriter, r *http.Request) {
 
 func (h *HTTPHandler) handleGitHistory(w http.ResponseWriter, r *http.Request) {
 	rootID := strings.TrimSpace(r.URL.Query().Get("root"))
+	subrepo := strings.TrimSpace(r.URL.Query().Get("subrepo"))
 	if rootID == "" {
 		respondError(w, http.StatusBadRequest, errInvalidRequest("root required"))
 		return
@@ -2138,6 +2142,7 @@ func (h *HTTPHandler) handleGitHistory(w http.ResponseWriter, r *http.Request) {
 	uc := h.service()
 	out, err := uc.GetGitHistory(r.Context(), usecase.GitHistoryInput{
 		RootID:       rootID,
+		SubRepo:      subrepo,
 		Limit:        limit,
 		BeforeCommit: strings.TrimSpace(r.URL.Query().Get("before_commit")),
 		AfterCommit:  strings.TrimSpace(r.URL.Query().Get("after_commit")),
@@ -2151,6 +2156,7 @@ func (h *HTTPHandler) handleGitHistory(w http.ResponseWriter, r *http.Request) {
 
 func (h *HTTPHandler) handleGitCommitFiles(w http.ResponseWriter, r *http.Request) {
 	rootID := strings.TrimSpace(r.URL.Query().Get("root"))
+	subrepo := strings.TrimSpace(r.URL.Query().Get("subrepo"))
 	commit := strings.TrimSpace(r.URL.Query().Get("commit"))
 	if rootID == "" {
 		respondError(w, http.StatusBadRequest, errInvalidRequest("root required"))
@@ -2162,8 +2168,9 @@ func (h *HTTPHandler) handleGitCommitFiles(w http.ResponseWriter, r *http.Reques
 	}
 	uc := h.service()
 	out, err := uc.GetGitCommitFiles(r.Context(), usecase.GitCommitFilesInput{
-		RootID: rootID,
-		Commit: commit,
+		RootID:  rootID,
+		SubRepo: subrepo,
+		Commit:  commit,
 	})
 	if err != nil {
 		respondError(w, http.StatusBadRequest, err)
@@ -2174,6 +2181,7 @@ func (h *HTTPHandler) handleGitCommitFiles(w http.ResponseWriter, r *http.Reques
 
 func (h *HTTPHandler) handleGitCommitDiff(w http.ResponseWriter, r *http.Request) {
 	rootID := strings.TrimSpace(r.URL.Query().Get("root"))
+	subrepo := strings.TrimSpace(r.URL.Query().Get("subrepo"))
 	commit := strings.TrimSpace(r.URL.Query().Get("commit"))
 	path := strings.TrimSpace(r.URL.Query().Get("path"))
 	if rootID == "" {
@@ -2190,9 +2198,10 @@ func (h *HTTPHandler) handleGitCommitDiff(w http.ResponseWriter, r *http.Request
 	}
 	uc := h.service()
 	out, err := uc.GetGitCommitDiff(r.Context(), usecase.GitCommitDiffInput{
-		RootID: rootID,
-		Commit: commit,
-		Path:   path,
+		RootID:  rootID,
+		SubRepo: subrepo,
+		Commit:  commit,
+		Path:    path,
 	})
 	if err != nil {
 		respondError(w, http.StatusBadRequest, err)
@@ -2232,12 +2241,13 @@ func (h *HTTPHandler) handleGitRelatedFileDiff(w http.ResponseWriter, r *http.Re
 
 func (h *HTTPHandler) handleGitBranches(w http.ResponseWriter, r *http.Request) {
 	rootID := strings.TrimSpace(r.URL.Query().Get("root"))
+	subrepo := strings.TrimSpace(r.URL.Query().Get("subrepo"))
 	if rootID == "" {
 		respondError(w, http.StatusBadRequest, errInvalidRequest("root required"))
 		return
 	}
 	uc := h.service()
-	out, err := uc.ListGitBranches(r.Context(), usecase.ListGitBranchesInput{RootID: rootID})
+	out, err := uc.ListGitBranches(r.Context(), usecase.ListGitBranchesInput{RootID: rootID, SubRepo: subrepo})
 	if err != nil {
 		respondError(w, http.StatusBadRequest, err)
 		return
@@ -2247,14 +2257,16 @@ func (h *HTTPHandler) handleGitBranches(w http.ResponseWriter, r *http.Request) 
 
 func (h *HTTPHandler) handleGitCheckout(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		RootID string `json:"root"`
-		Branch string `json:"branch"`
+		RootID  string `json:"root"`
+		SubRepo string `json:"subrepo"`
+		Branch  string `json:"branch"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		respondError(w, http.StatusBadRequest, errInvalidRequest("invalid json body"))
 		return
 	}
 	req.RootID = strings.TrimSpace(req.RootID)
+	req.SubRepo = strings.TrimSpace(req.SubRepo)
 	req.Branch = strings.TrimSpace(req.Branch)
 	if req.RootID == "" {
 		respondError(w, http.StatusBadRequest, errInvalidRequest("root required"))
@@ -2266,8 +2278,9 @@ func (h *HTTPHandler) handleGitCheckout(w http.ResponseWriter, r *http.Request) 
 	}
 	uc := h.service()
 	out, err := uc.CheckoutGitBranch(r.Context(), usecase.CheckoutGitBranchInput{
-		RootID: req.RootID,
-		Branch: req.Branch,
+		RootID:  req.RootID,
+		SubRepo: req.SubRepo,
+		Branch:  req.Branch,
 	})
 	if err != nil {
 		respondJSON(w, http.StatusConflict, map[string]any{
@@ -2285,7 +2298,7 @@ func (h *HTTPHandler) handleGitPull(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	uc := h.service()
-	out, err := uc.GitPull(r.Context(), usecase.GitActionInput{RootID: req.RootID})
+	out, err := uc.GitPull(r.Context(), usecase.GitActionInput{RootID: req.RootID, SubRepo: req.SubRepo})
 	respondGitAction(w, out, err, "git_pull_failed")
 }
 
@@ -2295,7 +2308,7 @@ func (h *HTTPHandler) handleGitPush(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	uc := h.service()
-	out, err := uc.GitPush(r.Context(), usecase.GitActionInput{RootID: req.RootID})
+	out, err := uc.GitPush(r.Context(), usecase.GitActionInput{RootID: req.RootID, SubRepo: req.SubRepo})
 	respondGitAction(w, out, err, "git_push_failed")
 }
 
@@ -2307,6 +2320,7 @@ func (h *HTTPHandler) handleGitCommit(w http.ResponseWriter, r *http.Request) {
 	uc := h.service()
 	out, err := uc.GitCommit(r.Context(), usecase.GitActionInput{
 		RootID:  req.RootID,
+		SubRepo: req.SubRepo,
 		Message: req.Message,
 	})
 	respondGitAction(w, out, err, "git_commit_failed")
@@ -2319,8 +2333,9 @@ func (h *HTTPHandler) handleGitStage(w http.ResponseWriter, r *http.Request) {
 	}
 	uc := h.service()
 	out, err := uc.GitStagePath(r.Context(), usecase.GitActionInput{
-		RootID: req.RootID,
-		Path:   req.Path,
+		RootID:  req.RootID,
+		SubRepo: req.SubRepo,
+		Path:    req.Path,
 	})
 	respondGitAction(w, out, err, "git_stage_failed")
 }
@@ -2332,8 +2347,9 @@ func (h *HTTPHandler) handleGitUnstage(w http.ResponseWriter, r *http.Request) {
 	}
 	uc := h.service()
 	out, err := uc.GitUnstagePath(r.Context(), usecase.GitActionInput{
-		RootID: req.RootID,
-		Path:   req.Path,
+		RootID:  req.RootID,
+		SubRepo: req.SubRepo,
+		Path:    req.Path,
 	})
 	respondGitAction(w, out, err, "git_unstage_failed")
 }
@@ -2345,15 +2361,17 @@ func (h *HTTPHandler) handleGitDiscard(w http.ResponseWriter, r *http.Request) {
 	}
 	uc := h.service()
 	out, err := uc.GitDiscardPath(r.Context(), usecase.GitActionInput{
-		RootID: req.RootID,
-		Path:   req.Path,
-		Status: req.Status,
+		RootID:  req.RootID,
+		SubRepo: req.SubRepo,
+		Path:    req.Path,
+		Status:  req.Status,
 	})
 	respondGitAction(w, out, err, "git_discard_failed")
 }
 
 type gitActionRequest struct {
 	RootID  string `json:"root"`
+	SubRepo string `json:"subrepo"`
 	Path    string `json:"path"`
 	Status  string `json:"status"`
 	Message string `json:"message"`
@@ -2366,6 +2384,7 @@ func decodeGitActionRequest(w http.ResponseWriter, r *http.Request, requirePath 
 		return req, false
 	}
 	req.RootID = strings.TrimSpace(req.RootID)
+	req.SubRepo = strings.TrimSpace(req.SubRepo)
 	req.Path = strings.TrimSpace(req.Path)
 	req.Status = strings.TrimSpace(req.Status)
 	req.Message = strings.TrimSpace(req.Message)
@@ -2933,6 +2952,9 @@ func managedDirResponse(dir fs.RootInfo) map[string]any {
 		resp["is_svn_repo"] = true
 	} else {
 		resp["is_svn_repo"] = false
+		if subRepos := gitview.DiscoverSubRepos(context.Background(), dir.RootPath); len(subRepos) > 0 {
+			resp["sub_repos"] = subRepos
+		}
 	}
 	if ok, err := gitview.IsWorktree(dir.RootPath); err == nil {
 		resp["is_git_worktree"] = ok

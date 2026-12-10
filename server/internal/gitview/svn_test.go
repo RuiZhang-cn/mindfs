@@ -105,7 +105,7 @@ func (f *fakeSvn) run(_ context.Context, dir string, args ...string) ([]byte, er
 		return []byte(f.wcRoot + "\n"), nil
 	case strings.HasPrefix(joined, "info --show-item relative-url"):
 		return []byte("^/trunk\n"), nil
-	case strings.HasPrefix(joined, "status --xml"):
+	case strings.HasPrefix(joined, "status -q --xml"), strings.HasPrefix(joined, "status --xml"):
 		return []byte(fakeSvnStatusXML), nil
 	case strings.HasPrefix(joined, "diff -c 12"):
 		return []byte(fakeSvnCommitDiff), nil
@@ -173,11 +173,9 @@ func TestParseSvnStatusXMLMapsCodes(t *testing.T) {
 		"src/app.go":    "M",
 		"docs/added.md": "A",
 		"old.txt":       "D",
-		"notes.txt":     "?",
 		"gone.txt":      "!",
 		"clash.txt":     "U",
 		"props-only":    "M",
-		"newdir":        "?",
 		"cl.txt":        "M",
 	}
 	for path, code := range want {
@@ -185,8 +183,10 @@ func TestParseSvnStatusXMLMapsCodes(t *testing.T) {
 			t.Errorf("status[%s] = %q, want %q", path, got[path], code)
 		}
 	}
-	if _, ok := got["ignored.log"]; ok {
-		t.Errorf("ignored entries must be skipped")
+	for _, hidden := range []string{"ignored.log", "notes.txt", "newdir", ".mindfs/state.json"} {
+		if _, ok := got[hidden]; ok {
+			t.Errorf("entry %s must be skipped (tracked-only SVN view)", hidden)
+		}
 	}
 }
 
@@ -209,17 +209,19 @@ func TestInspectStatusFallsBackToSvn(t *testing.T) {
 	if _, ok := byPath[".mindfs/state.json"]; ok {
 		t.Errorf(".mindfs entries must be ignored")
 	}
+	for _, unversioned := range []string{"notes.txt", "newdir", "ignored.log"} {
+		if _, ok := byPath[unversioned]; ok {
+			t.Errorf("unversioned/ignored entry %s must not appear in status", unversioned)
+		}
+	}
 	if item := byPath["src/app.go"]; item.Additions != 2 || item.Deletions != 1 {
 		t.Errorf("src/app.go stats = +%d -%d, want +2 -1", item.Additions, item.Deletions)
 	}
 	if item := byPath["clash.txt"]; item.Status != "U" || item.Additions != 1 || item.Deletions != 1 {
 		t.Errorf("clash.txt = %+v, property section must not be counted", item)
 	}
-	if item := byPath["notes.txt"]; item.Status != "?" || item.Additions != 3 {
-		t.Errorf("notes.txt = %+v", item)
-	}
-	if item := byPath["newdir"]; !item.IsDir {
-		t.Errorf("newdir should be a dir: %+v", item)
+	if item := byPath["docs/added.md"]; item.Status != "A" || item.Additions != 2 {
+		t.Errorf("docs/added.md = %+v, want status A with +2 lines", item)
 	}
 	if status.DirtyCount != len(status.Items) {
 		t.Errorf("dirty count mismatch")
@@ -232,7 +234,7 @@ func TestInspectStatusFallsBackToSvn(t *testing.T) {
 	}
 }
 
-func TestReadDiffSvnTrackedAndUntracked(t *testing.T) {
+func TestReadDiffSvnTrackedAndAdded(t *testing.T) {
 	root, _ := setupFakeSvnRoot(t)
 	diff, err := ReadDiff(context.Background(), root, "src/app.go")
 	if err != nil {
@@ -245,15 +247,18 @@ func TestReadDiffSvnTrackedAndUntracked(t *testing.T) {
 		t.Fatalf("tracked diff not normalized: %q", diff.Content)
 	}
 
-	untracked, err := ReadDiff(context.Background(), root, "notes.txt")
+	added, err := ReadDiff(context.Background(), root, "docs/added.md")
 	if err != nil {
-		t.Fatalf("ReadDiff untracked: %v", err)
+		t.Fatalf("ReadDiff added: %v", err)
 	}
-	wantContent := "diff --git a/notes.txt b/notes.txt\nnew file\n--- /dev/null\n+++ b/notes.txt\n@@ -0,0 +1,3 @@\n+line1\n+line2\n+line3\n\\ No newline at end of file"
-	if untracked.Content != wantContent || untracked.Additions != 3 || untracked.Deletions != 0 || untracked.Status != "?" {
-		t.Fatalf("untracked diff = %+v", untracked)
+	wantContent := "diff --git a/docs/added.md b/docs/added.md\nnew file\n--- /dev/null\n+++ b/docs/added.md\n@@ -0,0 +1,2 @@\n+# title\n+body"
+	if added.Content != wantContent || added.Additions != 2 || added.Deletions != 0 || added.Status != "A" {
+		t.Fatalf("added diff = %+v", added)
 	}
 
+	if _, err := ReadDiff(context.Background(), root, "notes.txt"); err == nil {
+		t.Fatalf("expected error for unversioned path")
+	}
 	if _, err := ReadDiff(context.Background(), root, "not-changed.txt"); err == nil {
 		t.Fatalf("expected error for unchanged path")
 	}
@@ -384,18 +389,18 @@ func TestCreateSvnBackupPacksDirtyFilesWithLimits(t *testing.T) {
 	for _, file := range reader.File {
 		names[file.Name] = file
 	}
-	for _, want := range []string{"src/app.go", "docs/added.md", "notes.txt", "clash.txt", "cl.txt", "newdir/a.txt", "newdir/sub/b.txt", "manifest.json"} {
+	for _, want := range []string{"src/app.go", "docs/added.md", "clash.txt", "cl.txt", "manifest.json"} {
 		if names[want] == nil {
 			t.Errorf("zip missing %s (have %v)", want, keys(names))
 		}
 	}
 	for name := range names {
-		if strings.Contains(name, ".svn") || strings.HasPrefix(name, "old.txt") || strings.HasPrefix(name, "gone.txt") || strings.HasPrefix(name, ".mindfs") {
+		if strings.Contains(name, ".svn") || strings.HasPrefix(name, "old.txt") || strings.HasPrefix(name, "gone.txt") || strings.HasPrefix(name, ".mindfs") || name == "notes.txt" || strings.HasPrefix(name, "newdir/") {
 			t.Errorf("zip must not contain %s", name)
 		}
 	}
-	if result.FileCount != 7 || len(result.Files) != 7 {
-		t.Fatalf("file count = %d", result.FileCount)
+	if result.FileCount != 4 || len(result.Files) != 4 {
+		t.Fatalf("file count = %d (files=%+v)", result.FileCount, result.Files)
 	}
 	rc, err := names["manifest.json"].Open()
 	if err != nil {
@@ -407,7 +412,7 @@ func TestCreateSvnBackupPacksDirtyFilesWithLimits(t *testing.T) {
 	if err := json.Unmarshal(raw, &manifest); err != nil {
 		t.Fatal(err)
 	}
-	if manifest.FileCount != 7 || manifest.Branch != "^/trunk" || manifest.VcsKind != VcsKindSvn {
+	if manifest.FileCount != 4 || manifest.Branch != "^/trunk" || manifest.VcsKind != VcsKindSvn {
 		t.Fatalf("manifest = %+v", manifest)
 	}
 
@@ -427,7 +432,7 @@ func TestCreateSvnBackupPacksDirtyFilesWithLimits(t *testing.T) {
 
 func TestCreateSvnBackupSkipsOversizedFiles(t *testing.T) {
 	root, _ := setupFakeSvnRoot(t)
-	big := filepath.Join(root, "notes.txt")
+	big := filepath.Join(root, "cl.txt")
 	f, err := os.OpenFile(big, os.O_WRONLY|os.O_TRUNC, 0o644)
 	if err != nil {
 		t.Fatal(err)
@@ -442,7 +447,7 @@ func TestCreateSvnBackupSkipsOversizedFiles(t *testing.T) {
 	}
 	found := false
 	for _, skipped := range result.Skipped {
-		if skipped.Path == "notes.txt" && skipped.Reason == "file_too_large" {
+		if skipped.Path == "cl.txt" && skipped.Reason == "file_too_large" {
 			found = true
 		}
 	}
@@ -450,7 +455,7 @@ func TestCreateSvnBackupSkipsOversizedFiles(t *testing.T) {
 		t.Fatalf("oversized file should be skipped: %+v", result.Skipped)
 	}
 	for _, file := range result.Files {
-		if file.Path == "notes.txt" {
+		if file.Path == "cl.txt" {
 			t.Fatalf("oversized file packed")
 		}
 	}
@@ -464,6 +469,133 @@ func TestCreateSvnBackupRejectsNonSvn(t *testing.T) {
 	defer restore()
 	if _, err := CreateSvnBackup(context.Background(), root); !errors.Is(err, ErrNotSvnWorkingCopy) {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestSvnPercentEncodedRelativeURL(t *testing.T) {
+	root := t.TempDir()
+	markNotGitRepo(t, root)
+	restore := SetSvnRunnerForTest(func(_ context.Context, dir string, args ...string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		switch {
+		case strings.HasPrefix(joined, "info --show-item wc-root"):
+			return []byte(root + "\n"), nil
+		case strings.HasPrefix(joined, "info --show-item relative-url"):
+			return []byte("^/trunk/Ai%E6%99%BA%E8%BF%90\n"), nil
+		case strings.HasPrefix(joined, "log --xml -v -r 12"):
+			return []byte(`<?xml version="1.0"?><log><logentry revision="12"><date>2026-12-05T08:30:00Z</date><paths><path action="M" kind="file">/trunk/Ai智运/public/index.html</path></paths><msg>update html</msg></logentry></log>`), nil
+		case strings.HasPrefix(joined, "diff -c 12"):
+			return []byte("Index: public/index.html\n===================================================================\n--- public/index.html\t(revision 11)\n+++ public/index.html\t(revision 12)\n@@ -1 +1 @@\n-old\n+new\n"), nil
+		}
+		return nil, errors.New("unexpected svn args: " + joined)
+	})
+	defer restore()
+
+	svn, ok := loadSvnContext(context.Background(), root)
+	if !ok {
+		t.Fatal("expected svn context")
+	}
+	if svn.relURL != "^/trunk/Ai智运" {
+		t.Fatalf("decoded relURL = %q, want %q", svn.relURL, "^/trunk/Ai智运")
+	}
+	files, err := ListCommitFiles(context.Background(), root, "r12")
+	if err != nil {
+		t.Fatalf("ListCommitFiles: %v", err)
+	}
+	if len(files.Items) != 1 || files.Items[0].Path != "public/index.html" {
+		t.Fatalf("files = %+v", files.Items)
+	}
+}
+
+func TestDiscoverSubReposDepthOne(t *testing.T) {
+	parent := t.TempDir()
+	mustMkdir := func(rel string) string {
+		dir := filepath.Join(parent, filepath.FromSlash(rel))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	hdDir := mustMkdir("hd")
+	qdDir := mustMkdir("qd")
+	releaseDir := mustMkdir("release")
+	nestedDir := mustMkdir("release/nested-svn")
+	dotDir := mustMkdir(".mindfs")
+	gitChildDir := mustMkdir("frontend-git")
+	if err := os.MkdirAll(filepath.Join(gitChildDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gitChildDir, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	markNotGitRepo(t, parent)
+	markNotGitRepo(t, hdDir)
+	markNotGitRepo(t, qdDir)
+	markNotGitRepo(t, releaseDir)
+	markNotGitRepo(t, nestedDir)
+	markNotGitRepo(t, dotDir)
+
+	var probeCount atomic.Int32
+	cleanHd := normalizeProbeRoot(hdDir)
+	cleanQd := normalizeProbeRoot(qdDir)
+	restoreSvn := SetSvnRunnerForTest(func(_ context.Context, dir string, args ...string) ([]byte, error) {
+		probeCount.Add(1)
+		joined := strings.Join(args, " ")
+		cleanDir := normalizeProbeRoot(dir)
+		if cleanDir == cleanHd || cleanDir == cleanQd {
+			if strings.HasPrefix(joined, "info --show-item wc-root") {
+				return []byte(dir + "\n"), nil
+			}
+			if strings.HasPrefix(joined, "info --show-item relative-url") {
+				if cleanDir == cleanHd {
+					return []byte("^/trunk/aizhiyun\n"), nil
+				}
+				return []byte("^/trunk/Ai%E6%99%BA%E8%BF%90\n"), nil
+			}
+		}
+		return nil, errors.New("exit status 1: svn: E155007: '" + dir + "' is not a working copy")
+	})
+	defer restoreSvn()
+
+	// Point git probe for frontend-git at a valid bare-minimum fake? Wait: HasRepo invokes real `git -C frontend-git rev-parse --show-toplevel`, which fails if .git only has HEAD without objects/refs. Instead of handcrafting .git internals, mark gitChildDir not a git repo here? No, test real git child if git works, or only test SVN + release + nested + cache! Let's check with an empty objects/refs or test SVN + non-VCS + depth-2 ignore cleanly without requiring `git` objects. Let's create valid minimal `.git` dirs (`objects` and `refs`).
+	for _, sub := range []string{".git/objects", ".git/refs"} {
+		if err := os.MkdirAll(filepath.Join(gitChildDir, filepath.FromSlash(sub)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	found := DiscoverSubRepos(context.Background(), parent)
+	byName := map[string]SubRepoInfo{}
+	for _, item := range found {
+		byName[item.Name] = item
+	}
+	if !byName["hd"].IsSvnRepo || byName["hd"].VcsKind != VcsKindSvn {
+		t.Fatalf("missing hd svn subrepo: %+v", found)
+	}
+	if !byName["qd"].IsSvnRepo || byName["qd"].VcsKind != VcsKindSvn {
+		t.Fatalf("missing qd svn subrepo: %+v", found)
+	}
+	if !byName["frontend-git"].IsGitRepo || byName["frontend-git"].VcsKind != VcsKindGit {
+		t.Fatalf("missing frontend-git subrepo: %+v", found)
+	}
+	if _, ok := byName["release"]; ok {
+		t.Fatalf("non-vcs release dir should be excluded: %+v", found)
+	}
+	if _, ok := byName["nested-svn"]; ok {
+		t.Fatalf("depth-2 subdir must not be scanned: %+v", found)
+	}
+	if _, ok := byName[".mindfs"]; ok {
+		t.Fatalf("dot-dir .mindfs must be excluded: %+v", found)
+	}
+
+	firstCount := probeCount.Load()
+	foundAgain := DiscoverSubRepos(context.Background(), parent)
+	if len(foundAgain) != len(found) {
+		t.Fatalf("cached subrepos mismatch: %+v vs %+v", foundAgain, found)
+	}
+	if probeCount.Load() != firstCount {
+		t.Fatalf("expected cached DiscoverSubRepos, svn calls grew %d -> %d", firstCount, probeCount.Load())
 	}
 }
 

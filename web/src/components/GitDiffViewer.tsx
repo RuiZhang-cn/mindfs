@@ -251,7 +251,7 @@ export function GitDiffViewer({ diff, root, sideBySide = false, onPathClick, onS
 
   React.useEffect(() => {
     selectedStartLineRef.current = undefined;
-  }, [diff.path]);
+  }, [displayPath]);
 
   React.useEffect(() => {
     const updateSelection = () => {
@@ -292,7 +292,7 @@ export function GitDiffViewer({ diff, root, sideBySide = false, onPathClick, onS
       const endLine = lineNumbers.length > 0 ? Math.max(...lineNumbers) : undefined;
       selectedStartLineRef.current = startLine;
       onSelectionChange({
-        filePath: diff.path,
+        filePath: displayPath,
         text,
         startLine,
         endLine,
@@ -308,7 +308,7 @@ export function GitDiffViewer({ diff, root, sideBySide = false, onPathClick, onS
       document.removeEventListener("selectionchange", handleSelectionChange);
       onSelectionChange(null);
     };
-  }, [diff.path, onSelectionChange]);
+  }, [displayPath, onSelectionChange]);
 
   return (
     <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }}>

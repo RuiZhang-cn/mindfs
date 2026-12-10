@@ -10,6 +10,7 @@ import { useI18n } from "../i18n";
 
 type GitStatusPanelProps = {
   rootId?: string;
+  subrepo?: string;
   status: GitStatusPayload | null;
   loading?: boolean;
   isFiltered?: boolean;
@@ -235,6 +236,7 @@ function GitIconButton({
 
 export function GitStatusPanel({
   rootId,
+  subrepo,
   status,
   loading = false,
   isFiltered = false,
@@ -295,14 +297,14 @@ export function GitStatusPanel({
     }
     let cancelled = false;
     setBranchesLoading(true);
-    void fetchGitBranches(rootId)
+    void fetchGitBranches(rootId, subrepo)
       .then((payload) => {
         if (!cancelled) {
           setBranches(payload.branches || []);
         }
       })
       .catch((err) => {
-        console.error("[git.branches] failed", { rootId, err });
+        console.error("[git.branches] failed", { rootId, subrepo, err });
         if (!cancelled) {
           setBranches([]);
         }
@@ -315,7 +317,7 @@ export function GitStatusPanel({
     return () => {
       cancelled = true;
     };
-  }, [branchMenuOpen, rootId, isSvn]);
+  }, [branchMenuOpen, rootId, subrepo, isSvn]);
 
   const runPanelAction = async (key: string, action?: () => void | Promise<void>) => {
     if (!action || actionBusy) {
@@ -349,7 +351,7 @@ export function GitStatusPanel({
     }
     await runPanelAction("svn-backup", async () => {
       try {
-        const result = await createSvnBackup(rootId);
+        const result = await createSvnBackup(rootId, subrepo);
         const skippedCount = result.skipped?.length || 0;
         const text = t("git.svnBackupSuccess", { count: result.file_count, path: result.path })
           + (skippedCount > 0 ? t("git.svnBackupSkipped", { count: skippedCount }) : "");
@@ -836,7 +838,7 @@ export function GitStatusPanel({
                 >
                   {isSvn ? item.status : renderStatusLabel(item.status)}
                 </span>
-                <span title={item.display_path || item.path} style={{ flex: 1, minWidth: 0, fontSize: "12px", color: "var(--text-primary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                <span title={item.display_path || (subrepo ? `${subrepo}/${item.path}` : item.path)} style={{ flex: 1, minWidth: 0, fontSize: "12px", color: "var(--text-primary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                   {compactPath(item.display_path || item.path)}
                 </span>
                 <span style={{ display: "inline-flex", alignItems: "center", gap: compact ? "2px" : "8px", fontSize: "11px", color: "var(--text-secondary)", flexShrink: 0 }}>

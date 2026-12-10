@@ -437,6 +437,7 @@ export const zhCN = {
   "git.svnStatusMissing": "缺失",
   "git.svnStatusConflicted": "冲突",
   "git.svnStatusUnversioned": "未受控",
+  "git.subReposLabel": "子目录仓库",
 
   "taskTemplate.close": "关闭",
   "taskTemplate.createTitle": "创建任务模板",

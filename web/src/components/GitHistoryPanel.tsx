@@ -11,6 +11,7 @@ import { SvnBadge } from "./GitStatusPanel";
 
 type GitHistoryPanelProps = {
   rootId: string;
+  subrepo?: string;
   items: GitHistoryItem[];
   /** Optional; falls back to detecting SVN "r<rev>" hashes. */
   vcsKind?: VcsKind;
@@ -67,6 +68,7 @@ function formatCommitTime(value: string, justNow: string): string {
 
 export function GitHistoryPanel({
   rootId,
+  subrepo,
   items,
   vcsKind,
   loading = false,
@@ -92,7 +94,7 @@ export function GitHistoryPanel({
       return;
     }
     setLoadingFiles((prev) => ({ ...prev, [commit.hash]: true }));
-    void fetchGitCommitFiles(rootId, commit.hash)
+    void fetchGitCommitFiles(rootId, commit.hash, subrepo)
       .then((payload) => {
         setFilesByCommit((prev) => ({ ...prev, [commit.hash]: payload.items || [] }));
       })
@@ -111,7 +113,7 @@ export function GitHistoryPanel({
         loadCommitFiles(commit);
       }
     });
-  }, [expandedCommits, items]);
+  }, [expandedCommits, items, subrepo]);
 
   const toggleCommit = (commit: GitHistoryItem) => {
     onToggleCommit?.(commit.hash);

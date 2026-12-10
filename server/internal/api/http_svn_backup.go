@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 
+	"mindfs/server/internal/api/usecase"
 	"mindfs/server/internal/gitview"
 )
 
@@ -14,7 +15,8 @@ import (
 // copy into <root>/.tmp/svn-backups/svn-backup-<ts>.zip.
 func (h *HTTPHandler) handleGitSvnBackup(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		RootID string `json:"root"`
+		RootID  string `json:"root"`
+		SubRepo string `json:"subrepo"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
 		respondError(w, http.StatusBadRequest, errInvalidRequest("invalid json body"))
@@ -30,16 +32,25 @@ func (h *HTTPHandler) handleGitSvnBackup(w http.ResponseWriter, r *http.Request)
 		respondError(w, http.StatusNotFound, err)
 		return
 	}
-	result, err := gitview.CreateSvnBackup(r.Context(), root.RootPath)
+	targetRoot, cleanSub, err := usecase.ResolveSubRepoRoot(root, req.SubRepo)
+	if err != nil {
+		respondError(w, http.StatusBadRequest, err)
+		return
+	}
+	result, err := gitview.CreateSvnBackup(r.Context(), targetRoot.RootPath)
 	if err != nil {
 		respondError(w, svnBackupErrorStatus(err), err)
 		return
+	}
+	if cleanSub != "" && result.Path != "" {
+		result.Path = cleanSub + "/" + result.Path
 	}
 	respondJSON(w, http.StatusOK, result)
 }
 
 func (h *HTTPHandler) handleGitSvnBackupList(w http.ResponseWriter, r *http.Request) {
 	rootID := strings.TrimSpace(r.URL.Query().Get("root"))
+	subrepo := strings.TrimSpace(r.URL.Query().Get("subrepo"))
 	if rootID == "" {
 		respondError(w, http.StatusBadRequest, errInvalidRequest("root required"))
 		return
@@ -49,10 +60,22 @@ func (h *HTTPHandler) handleGitSvnBackupList(w http.ResponseWriter, r *http.Requ
 		respondError(w, http.StatusNotFound, err)
 		return
 	}
-	result, err := gitview.ListSvnBackups(r.Context(), root.RootPath)
+	targetRoot, cleanSub, err := usecase.ResolveSubRepoRoot(root, subrepo)
+	if err != nil {
+		respondError(w, http.StatusBadRequest, err)
+		return
+	}
+	result, err := gitview.ListSvnBackups(r.Context(), targetRoot.RootPath)
 	if err != nil {
 		respondError(w, svnBackupErrorStatus(err), err)
 		return
+	}
+	if cleanSub != "" {
+		for i := range result.Items {
+			if result.Items[i].Path != "" {
+				result.Items[i].Path = cleanSub + "/" + result.Items[i].Path
+			}
+		}
 	}
 	respondJSON(w, http.StatusOK, result)
 }

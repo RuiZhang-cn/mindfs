@@ -63,8 +63,9 @@ type RepositoryInfo struct {
 }
 
 type DiffResult struct {
-	Path      string             `json:"path"`
-	OldPath   string             `json:"old_path,omitempty"`
+	Path        string             `json:"path"`
+	DisplayPath string             `json:"display_path,omitempty"`
+	OldPath     string             `json:"old_path,omitempty"`
 	Status    string             `json:"status"`
 	Additions int                `json:"additions"`
 	Deletions int                `json:"deletions"`

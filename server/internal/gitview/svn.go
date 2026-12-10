@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -75,6 +76,7 @@ func MarkNotGitRepoForTest(dir string) func() {
 func resetSvnProbeCache() {
 	svnProbeMisses.Range(func(key, _ any) bool { svnProbeMisses.Delete(key); return true })
 	svnProbeHits.Range(func(key, _ any) bool { svnProbeHits.Delete(key); return true })
+	subRepoProbeCache.Range(func(key, _ any) bool { subRepoProbeCache.Delete(key); return true })
 }
 
 func runSvn(ctx context.Context, dir string, args ...string) ([]byte, error) {
@@ -128,6 +130,18 @@ func normalizeProbeRoot(rootPath string) string {
 	return rootPath
 }
 
+func decodeSvnRelativeURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.Contains(trimmed, "%") {
+		return trimmed
+	}
+	decoded, err := url.PathUnescape(trimmed)
+	if err != nil || !utf8.ValidString(decoded) {
+		return trimmed
+	}
+	return decoded
+}
+
 // loadSvnContext probes rootPath with `svn info`. It never reads .svn itself.
 func loadSvnContext(ctx context.Context, rootPath string) (svnContext, bool) {
 	rootPath = normalizeProbeRoot(rootPath)
@@ -162,7 +176,7 @@ func loadSvnContext(ctx context.Context, rootPath string) (svnContext, bool) {
 	}
 	relURL := ""
 	if rel, err := runSvn(ctx, rootPath, "info", "--show-item", "relative-url", "--non-interactive"); err == nil {
-		relURL = strings.TrimSpace(string(rel))
+		relURL = decodeSvnRelativeURL(string(rel))
 	}
 	result := svnContext{wcRoot: filepath.Clean(wcRoot), rootPath: rootPath, relURL: relURL}
 	svnProbeHits.Store(rootPath, svnProbeHit{ctx: result, expiry: now.Add(svnProbeHitTTL)})
@@ -255,8 +269,6 @@ func svnStatusCode(item, props string, treeConflicted bool) string {
 		return "A"
 	case "deleted":
 		return "D"
-	case "unversioned":
-		return "?"
 	case "missing":
 		return "!"
 	case "conflicted":
@@ -281,7 +293,7 @@ func hasSvnMetaSegment(path string) bool {
 }
 
 func (s svnContext) statusItems(ctx context.Context) ([]StatusItem, error) {
-	out, err := runSvn(ctx, s.rootPath, "status", "--xml", "--non-interactive")
+	out, err := runSvn(ctx, s.rootPath, "status", "-q", "--xml", "--non-interactive")
 	if err != nil {
 		return nil, err
 	}
@@ -310,7 +322,7 @@ func (s svnContext) statusItems(ctx context.Context) ([]StatusItem, error) {
 		item := StatusItem{Path: record.Path, Status: record.Status, Staged: false}
 		target := filepath.Join(s.rootPath, filepath.FromSlash(record.Path))
 		switch record.Status {
-		case "?", "A":
+		case "A":
 			if info, err := os.Stat(target); err == nil && info.IsDir() {
 				item.IsDir = true
 			} else if lines, err := countFileLines(target); err == nil {
@@ -508,32 +520,38 @@ func (s svnContext) readDiff(ctx context.Context, relPath string) (DiffResult, e
 		return result, nil
 	}
 	target := filepath.Join(s.rootPath, filepath.FromSlash(matched.Path))
-	if matched.Status == "?" {
-		info, err := os.Stat(target)
-		if err != nil {
-			return DiffResult{}, err
+	out, err := runSvn(ctx, s.rootPath, "diff", "--non-interactive", "--internal-diff", "--", filepath.FromSlash(matched.Path))
+	content := ""
+	if err == nil {
+		content = normalizeSvnDiff(decodeGitDiffOutput(out, filepath.Ext(matched.Path)))
+	}
+	if matched.Status == "A" && (err != nil || strings.TrimSpace(content) == "") {
+		info, statErr := os.Stat(target)
+		if statErr != nil {
+			if err != nil {
+				return DiffResult{}, err
+			}
+			return DiffResult{}, statErr
 		}
 		if info.Size() > svnUntrackedDiffMaxBytes {
 			result.Content = "diff --git a/" + matched.Path + " b/" + matched.Path + "\nnew file\nFile too large to display"
 			return result, nil
 		}
-		data, err := os.ReadFile(target)
-		if err != nil {
-			return DiffResult{}, err
+		data, readErr := os.ReadFile(target)
+		if readErr != nil {
+			return DiffResult{}, readErr
 		}
-		content, adds := buildNewFileUnifiedDiff(matched.Path, data)
-		result.Content = content
+		newContent, adds := buildNewFileUnifiedDiff(matched.Path, data)
+		result.Content = newContent
 		result.Additions = adds
 		return result, nil
 	}
-	out, err := runSvn(ctx, s.rootPath, "diff", "--non-interactive", "--internal-diff", "--", filepath.FromSlash(matched.Path))
 	if err != nil {
 		if matched.Status == "!" {
 			return result, nil
 		}
 		return DiffResult{}, err
 	}
-	content := normalizeSvnDiff(decodeGitDiffOutput(out, filepath.Ext(matched.Path)))
 	result.Content = content
 	result.Additions, result.Deletions = diffStats(content)
 	return result, nil

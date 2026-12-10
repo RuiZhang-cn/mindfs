@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -101,11 +100,10 @@ func safeBackupRelPath(rel string) (string, bool) {
 	return rel, true
 }
 
-// collectSvnBackupCandidates expands modified/added/unversioned/conflicted
-// status entries into regular files. Directories are walked without ever
-// entering .svn, and symlinks/special files are ignored.
+// collectSvnBackupCandidates collects tracked locally modified/added/conflicted
+// regular files from `svn status -q --xml` without ever traversing .svn.
 func (s svnContext) collectSvnBackupCandidates(ctx context.Context) ([]svnBackupCandidate, error) {
-	out, err := runSvn(ctx, s.rootPath, "status", "--xml", "--non-interactive")
+	out, err := runSvn(ctx, s.rootPath, "status", "-q", "--xml", "--non-interactive")
 	if err != nil {
 		return nil, err
 	}
@@ -124,7 +122,7 @@ func (s svnContext) collectSvnBackupCandidates(ctx context.Context) ([]svnBackup
 	}
 	for _, record := range records {
 		switch record.Status {
-		case "M", "A", "?", "U":
+		case "M", "A", "U":
 		default:
 			continue
 		}
@@ -134,50 +132,10 @@ func (s svnContext) collectSvnBackupCandidates(ctx context.Context) ([]svnBackup
 		}
 		abs := filepath.Join(s.rootPath, filepath.FromSlash(rel))
 		info, err := os.Lstat(abs)
-		if err != nil {
+		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
-		if info.Mode().IsRegular() {
-			add(rel, record.Status, abs, info.Size())
-			continue
-		}
-		if !info.IsDir() {
-			continue
-		}
-		walkErr := filepath.WalkDir(abs, func(path string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return nil
-			}
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if d.IsDir() && d.Name() == ".svn" {
-				return filepath.SkipDir
-			}
-			childRel, relErr := filepath.Rel(s.rootPath, path)
-			if relErr != nil {
-				return nil
-			}
-			childRel = filepath.ToSlash(childRel)
-			if isSvnBackupExcluded(childRel) {
-				if d.IsDir() {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-			if !d.Type().IsRegular() {
-				return nil
-			}
-			childInfo, err := d.Info()
-			if err != nil {
-				return nil
-			}
-			add(childRel, record.Status, path, childInfo.Size())
-			return nil
-		})
-		if walkErr != nil {
-			return nil, walkErr
-		}
+		add(rel, record.Status, abs, info.Size())
 	}
 	sort.Slice(candidates, func(i, j int) bool { return candidates[i].rel < candidates[j].rel })
 	return candidates, nil

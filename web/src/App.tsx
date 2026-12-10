@@ -92,6 +92,8 @@ import {
   buildGitDiffCacheSignature,
   checkoutGitBranch,
   clearGitHistoryCache,
+  clearGitHistoryCacheForRoot,
+  clearGitSubRepoForRoot,
   commitGit,
   createGitWorktree,
   discardGitItem,
@@ -108,6 +110,7 @@ import {
   pullGit,
   pushGit,
   removeGitWorktree,
+  setGitSubRepoForRoot,
   stageGitItem,
   unstageGitItem,
   type GitBranchesPayload,
@@ -117,7 +120,18 @@ import {
   type GitStatusItem,
   type GitStatusPayload,
   type GitWorktreeItem,
+  type SubRepoInfo,
 } from "./services/git";
+import {
+  gitSubRepoScopeKey,
+  isGitScopeKeyForRoot,
+  joinSubRepoPath,
+  managedRootHasVcs,
+  normalizeSubRepoName,
+  normalizeSubRepos,
+  resolveEffectiveSubRepo,
+  resolveEffectiveVcsKind,
+} from "./services/gitSubRepos";
 import {
   relatedFileStatKey,
   useRelatedFileStats,
@@ -712,6 +726,7 @@ type ManagedRootPayload = {
   is_svn_repo?: boolean;
   vcs_kind?: "git" | "svn";
   is_git_worktree?: boolean;
+  sub_repos?: SubRepoInfo[];
   size?: number;
   mtime?: string;
 };
@@ -745,6 +760,7 @@ const FILE_SCROLL_STORAGE_KEY = "mindfs-file-scroll-positions";
 const LAST_ROOT_STORAGE_KEY = "mindfs-last-root-id";
 const GIT_STATUS_EXPANDED_STORAGE_KEY = "mindfs-git-status-expanded";
 const GIT_HISTORY_EXPANDED_STORAGE_KEY = "mindfs-git-history-expanded";
+const GIT_ACTIVE_SUBREPO_STORAGE_KEY = "mindfs-git-active-subrepo";
 const TASK_TEMPLATE_SELECTION_STORAGE_KEY = "mindfs-task-template-selection";
 const TASK_TEMPLATE_ALL_FILTER = "__all__";
 const CANDIDATE_FETCH_DEBOUNCE_MS = 512;
@@ -1294,6 +1310,23 @@ function loadBooleanRecord(key: string): Record<string, boolean> {
     return Object.fromEntries(
       Object.entries(parsed).filter(([, value]) => typeof value === "boolean"),
     ) as Record<string, boolean>;
+  } catch {
+    return {};
+  }
+}
+
+function loadStringRecord(key: string): Record<string, string> {
+  if (typeof window === "undefined") {
+    return {};
+  }
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(key) || "{}") as Record<string, unknown>;
+    return Object.fromEntries(
+      Object.entries(parsed)
+        .filter(([, value]) => typeof value === "string")
+        .map(([k, value]) => [k, normalizeSubRepoName(value as string)])
+        .filter(([, value]) => Boolean(value)),
+    );
   } catch {
     return {};
   }
@@ -2609,20 +2642,31 @@ export function App({ onGoHome }: AppProps) {
   const [mainEntries, setMainEntries] = useState<FileEntry[]>([]);
   const [mainDirectoryError, setMainDirectoryError] = useState("");
   const [gitStatus, setGitStatus] = useState<GitStatusPayload | null>(null);
-  const [gitStatusLoading, setGitStatusLoading] = useState(false);
   const [gitHistory, setGitHistory] = useState<GitHistoryPayload | null>(null);
-  const [gitHistoryLoading, setGitHistoryLoading] = useState(false);
   const [gitHistoryLoadingMore, setGitHistoryLoadingMore] = useState(false);
   const [gitStatusByRoot, setGitStatusByRoot] = useState<Record<string, GitStatusPayload | null>>({});
+  const gitStatusByRootRef = useRef<Record<string, GitStatusPayload | null>>({});
   const [gitStatusLoadingByRoot, setGitStatusLoadingByRoot] = useState<Record<string, boolean>>({});
+  const gitStatusLoadingByRootRef = useRef<Record<string, boolean>>({});
   const [gitHistoryByRoot, setGitHistoryByRoot] = useState<Record<string, GitHistoryPayload | null>>({});
+  const gitHistoryByRootRef = useRef<Record<string, GitHistoryPayload | null>>({});
   const [gitHistoryLoadingByRoot, setGitHistoryLoadingByRoot] = useState<Record<string, boolean>>({});
+  const [activeSubRepoByRoot, setActiveSubRepoByRoot] = useState<Record<string, string>>(() =>
+    loadStringRecord(GIT_ACTIVE_SUBREPO_STORAGE_KEY),
+  );
+  const activeSubRepoByRootRef = useRef<Record<string, string>>(activeSubRepoByRoot);
   const [gitStatusExpandedByRoot, setGitStatusExpandedByRoot] = useState<Record<string, boolean>>(() =>
     loadBooleanRecord(GIT_STATUS_EXPANDED_STORAGE_KEY),
   );
   const [gitHistoryExpandedByRoot, setGitHistoryExpandedByRoot] = useState<Record<string, Record<string, boolean>>>(() =>
     loadStringBooleanRecord(GIT_HISTORY_EXPANDED_STORAGE_KEY),
   );
+  const getEffectiveSubRepo = useCallback((rootID: string, metaOverride?: ManagedRootPayload | null): string => {
+    const meta = metaOverride ?? managedRootByIdRef.current[rootID];
+    const resolved = resolveEffectiveSubRepo(meta, activeSubRepoByRootRef.current[rootID]);
+    setGitSubRepoForRoot(rootID, resolved);
+    return resolved;
+  }, []);
   const [gitDiff, setGitDiff] = useState<GitDiffPayload | null>(null);
   const [relatedSelectedFileKey, setRelatedSelectedFileKey] = useState("");
   const [treeSortMode, setTreeSortMode] = useState<DirectorySortMode>(() => {
@@ -2975,6 +3019,13 @@ export function App({ onGoHome }: AppProps) {
     window.localStorage.setItem(GIT_HISTORY_EXPANDED_STORAGE_KEY, JSON.stringify(gitHistoryExpandedByRoot));
   }, [gitHistoryExpandedByRoot]);
   useEffect(() => {
+    activeSubRepoByRootRef.current = activeSubRepoByRoot;
+    if (typeof window === "undefined") {
+      return;
+    }
+    window.localStorage.setItem(GIT_ACTIVE_SUBREPO_STORAGE_KEY, JSON.stringify(activeSubRepoByRoot));
+  }, [activeSubRepoByRoot]);
+  useEffect(() => {
     if (typeof window === "undefined") {
       return;
     }
@@ -3275,9 +3326,65 @@ export function App({ onGoHome }: AppProps) {
       deleteRecordKeys(record, (key) => key.startsWith(sessionPrefix));
     };
 
-    clearGitHistoryCache(root);
+    clearGitHistoryCacheForRoot(root);
+    clearGitSubRepoForRoot(root);
     clearFileCacheForRoot(root);
     void clearCachedSessionsForRoot(root);
+
+    delete activeSubRepoByRootRef.current[root];
+    deleteRecordKeys(gitStatusByRootRef.current, (key) => isGitScopeKeyForRoot(key, root));
+    deleteRecordKeys(gitStatusLoadingByRootRef.current, (key) => isGitScopeKeyForRoot(key, root));
+    deleteRecordKeys(gitHistoryByRootRef.current, (key) => isGitScopeKeyForRoot(key, root));
+    setActiveSubRepoByRoot((prev) => {
+      if (!(root in prev)) return prev;
+      const next = { ...prev };
+      delete next[root];
+      return next;
+    });
+    setGitStatusByRoot((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      for (const key of Object.keys(next)) {
+        if (isGitScopeKeyForRoot(key, root)) {
+          delete next[key];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+    setGitStatusLoadingByRoot((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      for (const key of Object.keys(next)) {
+        if (isGitScopeKeyForRoot(key, root)) {
+          delete next[key];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+    setGitHistoryByRoot((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      for (const key of Object.keys(next)) {
+        if (isGitScopeKeyForRoot(key, root)) {
+          delete next[key];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+    setGitHistoryLoadingByRoot((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      for (const key of Object.keys(next)) {
+        if (isGitScopeKeyForRoot(key, root)) {
+          delete next[key];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
 
     delete boundSessionByRootRef.current[root];
     delete drawerSessionByRootRef.current[root];
@@ -3314,16 +3421,26 @@ export function App({ onGoHome }: AppProps) {
     );
 
     setGitStatusExpandedByRoot((prev) => {
-      if (!(root in prev)) return prev;
       const next = { ...prev };
-      delete next[root];
-      return next;
+      let changed = false;
+      for (const key of Object.keys(next)) {
+        if (isGitScopeKeyForRoot(key, root)) {
+          delete next[key];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
     });
     setGitHistoryExpandedByRoot((prev) => {
-      if (!(root in prev)) return prev;
       const next = { ...prev };
-      delete next[root];
-      return next;
+      let changed = false;
+      for (const key of Object.keys(next)) {
+        if (isGitScopeKeyForRoot(key, root)) {
+          delete next[key];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
     });
     setMainContentViewByRoot((prev) => {
       if (!(root in prev)) return prev;
@@ -5183,99 +5300,124 @@ export function App({ onGoHome }: AppProps) {
     [],
   );
 
-  const refreshGitStatus = useCallback(async (rootID: string) => {
+  const refreshGitStatus = useCallback(async (rootID: string, explicitSubRepo?: string) => {
     if (!rootID) {
       if (!currentRootIdRef.current) {
         setGitStatus(null);
-        setGitStatusLoading(false);
       }
       return null;
     }
-    const shouldApply = () => currentRootIdRef.current === rootID;
     const rootMeta = managedRootByIdRef.current[rootID];
-    if (rootMeta?.is_git_repo !== true && rootMeta?.is_svn_repo !== true) {
+    const targetSub = explicitSubRepo !== undefined
+      ? normalizeSubRepoName(explicitSubRepo)
+      : getEffectiveSubRepo(rootID, rootMeta);
+    setGitSubRepoForRoot(rootID, targetSub);
+    const scopeKey = gitSubRepoScopeKey(rootID, targetSub);
+    const shouldApply = () =>
+      currentRootIdRef.current === rootID && getEffectiveSubRepo(rootID) === targetSub;
+    if (!managedRootHasVcs(rootMeta)) {
       const fallback = {
         available: false,
         dirty_count: 0,
         items: [],
       } as GitStatusPayload;
-      setGitStatusByRoot((prev) => ({ ...prev, [rootID]: fallback }));
-      setGitStatusLoadingByRoot((prev) => ({ ...prev, [rootID]: false }));
+      gitStatusByRootRef.current = { ...gitStatusByRootRef.current, [scopeKey]: fallback };
+      gitStatusLoadingByRootRef.current = { ...gitStatusLoadingByRootRef.current, [scopeKey]: false };
+      setGitStatusByRoot((prev) => ({ ...prev, [scopeKey]: fallback }));
+      setGitStatusLoadingByRoot((prev) => ({ ...prev, [scopeKey]: false }));
       if (shouldApply()) {
         setGitStatus(fallback);
-        setGitStatusLoading(false);
       }
       return fallback;
     }
-    setGitStatusLoadingByRoot((prev) => ({ ...prev, [rootID]: true }));
-    if (shouldApply()) {
-      setGitStatusLoading(true);
-    }
+    gitStatusLoadingByRootRef.current = { ...gitStatusLoadingByRootRef.current, [scopeKey]: true };
+    setGitStatusLoadingByRoot((prev) => ({ ...prev, [scopeKey]: true }));
     try {
-      const next = await fetchGitStatus(rootID);
-      setGitStatusByRoot((prev) => ({ ...prev, [rootID]: next }));
+      const next = await fetchGitStatus(rootID, targetSub);
+      gitStatusByRootRef.current = { ...gitStatusByRootRef.current, [scopeKey]: next };
+      setGitStatusByRoot((prev) => ({ ...prev, [scopeKey]: next }));
       if (shouldApply()) {
         setGitStatus(next);
       }
       return next;
     } catch (err) {
-      console.error("[git.status] failed", { rootID, err });
+      console.error("[git.status] failed", { rootID, subrepo: targetSub, err });
       const fallback = {
         available: false,
         dirty_count: 0,
         items: [],
       } as GitStatusPayload;
-      setGitStatusByRoot((prev) => ({ ...prev, [rootID]: fallback }));
+      gitStatusByRootRef.current = { ...gitStatusByRootRef.current, [scopeKey]: fallback };
+      setGitStatusByRoot((prev) => ({ ...prev, [scopeKey]: fallback }));
       if (shouldApply()) {
         setGitStatus(fallback);
       }
       return fallback;
     } finally {
-      setGitStatusLoadingByRoot((prev) => ({ ...prev, [rootID]: false }));
-      if (shouldApply()) {
-        setGitStatusLoading(false);
-      }
+      gitStatusLoadingByRootRef.current = { ...gitStatusLoadingByRootRef.current, [scopeKey]: false };
+      setGitStatusLoadingByRoot((prev) => ({ ...prev, [scopeKey]: false }));
     }
-  }, []);
+  }, [getEffectiveSubRepo]);
 
   const refreshGitHistory = useCallback(async (
     rootID: string,
-    options?: { force?: boolean; waitForIncremental?: boolean },
+    options?: { force?: boolean; waitForIncremental?: boolean; subrepo?: string },
   ) => {
     if (!rootID) {
       setGitHistory(null);
-      setGitHistoryLoading(false);
       return null;
     }
+    const rootMeta = managedRootByIdRef.current[rootID];
+    const targetSub = options?.subrepo !== undefined
+      ? normalizeSubRepoName(options.subrepo)
+      : getEffectiveSubRepo(rootID, rootMeta);
+    setGitSubRepoForRoot(rootID, targetSub);
+    const scopeKey = gitSubRepoScopeKey(rootID, targetSub);
+    const shouldApply = () =>
+      currentRootIdRef.current === rootID && getEffectiveSubRepo(rootID) === targetSub;
+    if (!managedRootHasVcs(rootMeta)) {
+      const fallback = { available: false, items: [], has_more: false } as GitHistoryPayload;
+      gitHistoryByRootRef.current = { ...gitHistoryByRootRef.current, [scopeKey]: fallback };
+      setGitHistoryByRoot((prev) => ({ ...prev, [scopeKey]: fallback }));
+      setGitHistoryLoadingByRoot((prev) => ({ ...prev, [scopeKey]: false }));
+      if (shouldApply()) {
+        setGitHistory(fallback);
+      }
+      return fallback;
+    }
     if (!options?.force) {
-      const cachedHead = getCachedGitHistoryHead(rootID);
+      const cachedHead = getCachedGitHistoryHead(rootID, undefined, targetSub);
       if (cachedHead && cachedHead.items.length > 0) {
-        setGitHistoryByRoot((prev) => ({ ...prev, [rootID]: cachedHead }));
-        if (currentRootIdRef.current === rootID) {
+        gitHistoryByRootRef.current = { ...gitHistoryByRootRef.current, [scopeKey]: cachedHead };
+        setGitHistoryByRoot((prev) => ({ ...prev, [scopeKey]: cachedHead }));
+        if (shouldApply()) {
           setGitHistory(cachedHead);
         }
         const newest = cachedHead.items[0]?.hash || "";
         if (newest) {
           const refreshAfterNewest = async () => {
             try {
+              setGitSubRepoForRoot(rootID, targetSub);
               const next = await fetchGitHistory(rootID, { afterCommit: newest });
               if (next.commit_missing || (next.items || []).length > 0) {
-                clearGitHistoryCache(rootID);
-                const fresh = await fetchGitHistory(rootID, { force: true });
-                setGitHistoryByRoot((prev) => ({ ...prev, [rootID]: fresh }));
-                if (currentRootIdRef.current === rootID) {
+                clearGitHistoryCache(rootID, targetSub);
+                const fresh = await fetchGitHistory(rootID, { force: true, subrepo: targetSub });
+                gitHistoryByRootRef.current = { ...gitHistoryByRootRef.current, [scopeKey]: fresh };
+                setGitHistoryByRoot((prev) => ({ ...prev, [scopeKey]: fresh }));
+                if (shouldApply()) {
                   setGitHistory(fresh);
                 }
                 return fresh;
               }
-              const fresh = getCachedGitHistoryHead(rootID) || next;
-              setGitHistoryByRoot((prev) => ({ ...prev, [rootID]: fresh }));
-              if (currentRootIdRef.current === rootID) {
+              const fresh = getCachedGitHistoryHead(rootID, undefined, targetSub) || next;
+              gitHistoryByRootRef.current = { ...gitHistoryByRootRef.current, [scopeKey]: fresh };
+              setGitHistoryByRoot((prev) => ({ ...prev, [scopeKey]: fresh }));
+              if (shouldApply()) {
                 setGitHistory(fresh);
               }
               return fresh;
             } catch (err) {
-              console.error("[git.history.after] failed", { rootID, afterCommit: newest, err });
+              console.error("[git.history.after] failed", { rootID, subrepo: targetSub, afterCommit: newest, err });
               return cachedHead;
             }
           };
@@ -5287,94 +5429,88 @@ export function App({ onGoHome }: AppProps) {
         return cachedHead;
       }
     }
-    setGitHistoryLoadingByRoot((prev) => ({ ...prev, [rootID]: true }));
-    if (currentRootIdRef.current === rootID) {
-      setGitHistoryLoading(true);
-    }
+    setGitHistoryLoadingByRoot((prev) => ({ ...prev, [scopeKey]: true }));
     try {
-      const next = await fetchGitHistory(rootID, { force: options?.force });
+      const next = await fetchGitHistory(rootID, { force: options?.force, subrepo: targetSub });
       if (next.commit_missing) {
-        clearGitHistoryCache(rootID);
-        const fresh = await fetchGitHistory(rootID, { force: true });
-        setGitHistoryByRoot((prev) => ({ ...prev, [rootID]: fresh }));
-        if (currentRootIdRef.current === rootID) {
+        clearGitHistoryCache(rootID, targetSub);
+        const fresh = await fetchGitHistory(rootID, { force: true, subrepo: targetSub });
+        gitHistoryByRootRef.current = { ...gitHistoryByRootRef.current, [scopeKey]: fresh };
+        setGitHistoryByRoot((prev) => ({ ...prev, [scopeKey]: fresh }));
+        if (shouldApply()) {
           setGitHistory(fresh);
         }
         return fresh;
       }
-      setGitHistoryByRoot((prev) => ({ ...prev, [rootID]: next }));
-      if (currentRootIdRef.current === rootID) {
+      gitHistoryByRootRef.current = { ...gitHistoryByRootRef.current, [scopeKey]: next };
+      setGitHistoryByRoot((prev) => ({ ...prev, [scopeKey]: next }));
+      if (shouldApply()) {
         setGitHistory(next);
       }
       return next;
     } catch (err) {
-      console.error("[git.history] failed", { rootID, err });
+      console.error("[git.history] failed", { rootID, subrepo: targetSub, err });
       const fallback = { available: false, items: [], has_more: false } as GitHistoryPayload;
-      setGitHistoryByRoot((prev) => ({ ...prev, [rootID]: fallback }));
-      if (currentRootIdRef.current === rootID) {
+      gitHistoryByRootRef.current = { ...gitHistoryByRootRef.current, [scopeKey]: fallback };
+      setGitHistoryByRoot((prev) => ({ ...prev, [scopeKey]: fallback }));
+      if (shouldApply()) {
         setGitHistory(fallback);
       }
       return fallback;
     } finally {
-      setGitHistoryLoadingByRoot((prev) => ({ ...prev, [rootID]: false }));
-      if (currentRootIdRef.current === rootID) {
-        setGitHistoryLoading(false);
-      }
+      setGitHistoryLoadingByRoot((prev) => ({ ...prev, [scopeKey]: false }));
     }
-  }, []);
+  }, [getEffectiveSubRepo]);
 
   const loadMoreGitHistory = useCallback(async (targetRootID?: string) => {
     const rootID = targetRootID || currentRootIdRef.current;
     if (!rootID || gitHistoryLoadingMore) {
       return;
     }
+    const targetSub = getEffectiveSubRepo(rootID);
+    const scopeKey = gitSubRepoScopeKey(rootID, targetSub);
     const currentItems =
-      (targetRootID ? gitHistoryByRoot[rootID]?.items : gitHistory?.items) || [];
+      (targetRootID ? gitHistoryByRootRef.current[scopeKey]?.items : gitHistory?.items) || [];
     const beforeCommit = currentItems[currentItems.length - 1]?.hash || "";
     if (!beforeCommit) {
       return;
     }
     setGitHistoryLoadingMore(true);
     try {
-      const next = await fetchGitHistory(rootID, { beforeCommit });
+      const next = await fetchGitHistory(rootID, { beforeCommit, subrepo: targetSub });
       if (next.commit_missing) {
-        clearGitHistoryCache(rootID);
-        const fresh = await fetchGitHistory(rootID, { force: true });
-        setGitHistoryByRoot((prev) => ({ ...prev, [rootID]: fresh }));
-        if (currentRootIdRef.current === rootID) {
+        clearGitHistoryCache(rootID, targetSub);
+        const fresh = await fetchGitHistory(rootID, { force: true, subrepo: targetSub });
+        gitHistoryByRootRef.current = { ...gitHistoryByRootRef.current, [scopeKey]: fresh };
+        setGitHistoryByRoot((prev) => ({ ...prev, [scopeKey]: fresh }));
+        if (currentRootIdRef.current === rootID && getEffectiveSubRepo(rootID) === targetSub) {
           setGitHistory(fresh);
         }
         return;
       }
-      const cached = getCachedGitHistory(rootID);
+      const cached = getCachedGitHistory(rootID, targetSub);
       const loadedCount = currentItems.length + next.items.length;
-      if (currentRootIdRef.current === rootID) {
-        if (cached) {
-          setGitHistory({
+      const mergedPayload = cached
+        ? {
             ...cached,
             items: cached.items.slice(0, loadedCount),
             has_more: cached.items.length > loadedCount || cached.has_more,
-          });
-        } else {
-          setGitHistory(next);
-        }
+          }
+        : next;
+      if (currentRootIdRef.current === rootID && getEffectiveSubRepo(rootID) === targetSub) {
+        setGitHistory(mergedPayload);
       }
+      gitHistoryByRootRef.current = { ...gitHistoryByRootRef.current, [scopeKey]: mergedPayload };
       setGitHistoryByRoot((prev) => ({
         ...prev,
-        [rootID]: cached
-          ? {
-              ...cached,
-              items: cached.items.slice(0, loadedCount),
-              has_more: cached.items.length > loadedCount || cached.has_more,
-            }
-          : next,
+        [scopeKey]: mergedPayload,
       }));
     } catch (err) {
-      console.error("[git.history.more] failed", { rootID, beforeCommit, err });
+      console.error("[git.history.more] failed", { rootID, subrepo: targetSub, beforeCommit, err });
     } finally {
       setGitHistoryLoadingMore(false);
     }
-  }, [gitHistory, gitHistoryByRoot, gitHistoryLoadingMore]);
+  }, [getEffectiveSubRepo, gitHistory, gitHistoryLoadingMore]);
 
   const loadSessionsForRoot = useCallback(
     async (
@@ -5669,11 +5805,51 @@ export function App({ onGoHome }: AppProps) {
     };
   }, [currentRootId, multiProjectSessionsEnabled, sessionListMode, sessionSearchAppliedQuery, sessionSearchOpen]);
 
+  const selectSubRepoForRoot = useCallback(
+    (rootID: string, subrepo: string) => {
+      const nextSub = resolveEffectiveSubRepo(managedRootByIdRef.current[rootID], subrepo);
+      if (!rootID || !nextSub) {
+        return;
+      }
+      if (getEffectiveSubRepo(rootID) === nextSub) {
+        return;
+      }
+      activeSubRepoByRootRef.current = { ...activeSubRepoByRootRef.current, [rootID]: nextSub };
+      setActiveSubRepoByRoot((prev) => ({ ...prev, [rootID]: nextSub }));
+      setGitSubRepoForRoot(rootID, nextSub);
+      const nextScope = gitSubRepoScopeKey(rootID, nextSub);
+      const cachedStatus = gitStatusByRootRef.current[nextScope] || null;
+      const cachedHistory =
+        gitHistoryByRootRef.current[nextScope] ||
+        getCachedGitHistoryHead(rootID, undefined, nextSub) ||
+        null;
+      if (cachedHistory && !gitHistoryByRootRef.current[nextScope]) {
+        gitHistoryByRootRef.current = { ...gitHistoryByRootRef.current, [nextScope]: cachedHistory };
+        setGitHistoryByRoot((prev) => ({ ...prev, [nextScope]: cachedHistory }));
+      }
+      if (currentRootIdRef.current === rootID) {
+        setGitDiff(null);
+        setGitStatus(cachedStatus);
+        setGitHistory(cachedHistory);
+      }
+      if (!cachedStatus && gitStatusLoadingByRootRef.current[nextScope] !== true) {
+        void refreshGitStatus(rootID, nextSub);
+      }
+      if (!gitHistoryByRootRef.current[nextScope]) {
+        void refreshGitHistory(rootID, { subrepo: nextSub });
+      }
+    },
+    [getEffectiveSubRepo, refreshGitHistory, refreshGitStatus],
+  );
+
   const openGitDiff = useCallback(
-    async (rootID: string, item: GitStatusItem, options?: { preserveRelatedSelection?: boolean; repoPath?: string }) => {
+    async (rootID: string, item: GitStatusItem, options?: { preserveRelatedSelection?: boolean; repoPath?: string; subrepo?: string }) => {
       if (!rootID || !item?.path) {
         return;
       }
+      const targetSub = options?.repoPath
+        ? ""
+        : (options?.subrepo !== undefined ? normalizeSubRepoName(options.subrepo) : getEffectiveSubRepo(rootID));
       fileOpenRequestRef.current += 1;
       if (!options?.preserveRelatedSelection) {
         setRelatedSelectedFileKey("");
@@ -5694,6 +5870,7 @@ export function App({ onGoHome }: AppProps) {
         const next = await fetchGitDiff(rootID, item.path, {
           cacheSignature: buildGitDiffCacheSignature(item),
           repoPath: options?.repoPath,
+          subrepo: targetSub || undefined,
         });
         setGitDiff(next);
         if (currentRootIdRef.current !== rootID) {
@@ -5703,17 +5880,20 @@ export function App({ onGoHome }: AppProps) {
           setIsLeftOpen(false);
         }
       } catch (err) {
-        console.error("[git.diff] failed", { rootID, path: item.path, err });
+        console.error("[git.diff] failed", { rootID, subrepo: targetSub, path: item.path, err });
       }
     },
-    [isMobile, replaceURLState, setMainViewPreferenceForRoot],
+    [getEffectiveSubRepo, isMobile, replaceURLState, setMainViewPreferenceForRoot],
   );
 
   const openGitCommitDiff = useCallback(
-    async (rootID: string, commit: GitHistoryItem, item: GitStatusItem) => {
+    async (rootID: string, commit: GitHistoryItem, item: GitStatusItem, explicitSubRepo?: string) => {
       if (!rootID || !commit?.hash || !item?.path) {
         return;
       }
+      const targetSub = explicitSubRepo !== undefined
+        ? normalizeSubRepoName(explicitSubRepo)
+        : getEffectiveSubRepo(rootID);
       fileOpenRequestRef.current += 1;
       setRelatedSelectedFileKey("");
       setMainViewPreferenceForRoot(rootID, "git-diff");
@@ -5729,7 +5909,7 @@ export function App({ onGoHome }: AppProps) {
         pluginQuery: {},
       });
       try {
-        const next = await fetchGitCommitDiff(rootID, commit.hash, item);
+        const next = await fetchGitCommitDiff(rootID, commit.hash, item, targetSub || undefined);
         setGitDiff(next);
         if (currentRootIdRef.current !== rootID) {
           setCurrentRootId(rootID);
@@ -5740,13 +5920,14 @@ export function App({ onGoHome }: AppProps) {
       } catch (err) {
         console.error("[git.commit.diff] failed", {
           rootID,
+          subrepo: targetSub,
           commit: commit.hash,
           path: item.path,
           err,
         });
       }
     },
-    [isMobile, replaceURLState, setMainViewPreferenceForRoot],
+    [getEffectiveSubRepo, isMobile, replaceURLState, setMainViewPreferenceForRoot],
   );
 
   const switchGitBranch = useCallback(
@@ -5754,12 +5935,15 @@ export function App({ onGoHome }: AppProps) {
       if (!rootID || !branch) {
         return;
       }
+      const targetSub = getEffectiveSubRepo(rootID);
+      const scopeKey = gitSubRepoScopeKey(rootID, targetSub);
       try {
-        const nextStatus = await checkoutGitBranch(rootID, branch);
-        clearGitHistoryCache(rootID);
-        setGitStatusByRoot((prev) => ({ ...prev, [rootID]: nextStatus }));
-        await refreshGitHistory(rootID, { force: true });
-        if (currentRootIdRef.current === rootID) {
+        const nextStatus = await checkoutGitBranch(rootID, branch, targetSub);
+        clearGitHistoryCache(rootID, targetSub);
+        gitStatusByRootRef.current = { ...gitStatusByRootRef.current, [scopeKey]: nextStatus };
+        setGitStatusByRoot((prev) => ({ ...prev, [scopeKey]: nextStatus }));
+        await refreshGitHistory(rootID, { force: true, subrepo: targetSub });
+        if (currentRootIdRef.current === rootID && getEffectiveSubRepo(rootID) === targetSub) {
           setGitStatus(nextStatus);
           setGitDiff(null);
           setFile(null);
@@ -5769,6 +5953,7 @@ export function App({ onGoHome }: AppProps) {
         const message = err instanceof Error ? err.message : t("git.checkoutFailed");
         console.error("[git.checkout] failed", {
           rootID,
+          subrepo: targetSub,
           branch,
           message,
           payload: err instanceof ProtectedAPIError ? err.payload : undefined,
@@ -5786,17 +5971,19 @@ export function App({ onGoHome }: AppProps) {
         throw err;
       }
     },
-    [refreshGitHistory, refreshTreeDir, t],
+    [getEffectiveSubRepo, refreshGitHistory, refreshTreeDir, t],
   );
 
   const applyGitActionResult = useCallback(
-    async (rootID: string, nextStatus: GitStatusPayload, options?: { refreshHistory?: boolean; clearDiff?: boolean }) => {
-      clearGitHistoryCache(rootID);
-      setGitStatusByRoot((prev) => ({ ...prev, [rootID]: nextStatus }));
+    async (rootID: string, targetSub: string, nextStatus: GitStatusPayload, options?: { refreshHistory?: boolean; clearDiff?: boolean }) => {
+      const scopeKey = gitSubRepoScopeKey(rootID, targetSub);
+      clearGitHistoryCache(rootID, targetSub);
+      gitStatusByRootRef.current = { ...gitStatusByRootRef.current, [scopeKey]: nextStatus };
+      setGitStatusByRoot((prev) => ({ ...prev, [scopeKey]: nextStatus }));
       if (options?.refreshHistory !== false) {
-        await refreshGitHistory(rootID, { force: true });
+        await refreshGitHistory(rootID, { force: true, subrepo: targetSub });
       }
-      if (currentRootIdRef.current !== rootID) {
+      if (currentRootIdRef.current !== rootID || getEffectiveSubRepo(rootID) !== targetSub) {
         return;
       }
       setGitStatus(nextStatus);
@@ -5805,26 +5992,28 @@ export function App({ onGoHome }: AppProps) {
       }
       await refreshTreeDir(rootID, selectedDirRef.current || ".", true);
     },
-    [refreshGitHistory, refreshTreeDir],
+    [getEffectiveSubRepo, refreshGitHistory, refreshTreeDir],
   );
 
   const runGitAction = useCallback(
     async (
       rootID: string,
       action: string,
-      run: () => Promise<{ status: GitStatusPayload; output?: string }>,
+      run: (subrepo: string) => Promise<{ status: GitStatusPayload; output?: string }>,
       options?: { refreshHistory?: boolean; clearDiff?: boolean },
     ) => {
       if (!rootID) {
         return;
       }
+      const targetSub = getEffectiveSubRepo(rootID);
       try {
-        const result = await run();
-        await applyGitActionResult(rootID, result.status, options);
+        const result = await run(targetSub);
+        await applyGitActionResult(rootID, targetSub, result.status, options);
       } catch (err) {
         const message = err instanceof Error ? err.message : t("common.actionFailed", { action });
         console.error(`[git.${action}] failed`, {
           rootID,
+          subrepo: targetSub,
           message,
           payload: err instanceof ProtectedAPIError ? err.payload : undefined,
           err,
@@ -5833,30 +6022,30 @@ export function App({ onGoHome }: AppProps) {
         throw err;
       }
     },
-    [applyGitActionResult, t],
+    [applyGitActionResult, getEffectiveSubRepo, t],
   );
 
   const handleGitPull = useCallback(
     (rootID: string) =>
-      runGitAction(rootID, "pull", () => pullGit(rootID), { clearDiff: true }),
+      runGitAction(rootID, "pull", (subrepo) => pullGit(rootID, subrepo), { clearDiff: true }),
     [runGitAction],
   );
 
   const handleGitPush = useCallback(
     (rootID: string) =>
-      runGitAction(rootID, "push", () => pushGit(rootID)),
+      runGitAction(rootID, "push", (subrepo) => pushGit(rootID, subrepo)),
     [runGitAction],
   );
 
   const handleGitCommit = useCallback(
     (rootID: string, message: string) =>
-      runGitAction(rootID, "commit", () => commitGit(rootID, message), { clearDiff: true }),
+      runGitAction(rootID, "commit", (subrepo) => commitGit(rootID, message, subrepo), { clearDiff: true }),
     [runGitAction],
   );
 
   const handleGitStageItem = useCallback(
     (rootID: string, item: GitStatusItem) =>
-      runGitAction(rootID, "stage", () => stageGitItem(rootID, item), {
+      runGitAction(rootID, "stage", (subrepo) => stageGitItem(rootID, item, subrepo), {
         refreshHistory: false,
         clearDiff: true,
       }),
@@ -5865,7 +6054,7 @@ export function App({ onGoHome }: AppProps) {
 
   const handleGitUnstageItem = useCallback(
     (rootID: string, item: GitStatusItem) =>
-      runGitAction(rootID, "unstage", () => unstageGitItem(rootID, item), {
+      runGitAction(rootID, "unstage", (subrepo) => unstageGitItem(rootID, item, subrepo), {
         refreshHistory: false,
         clearDiff: true,
       }),
@@ -5874,7 +6063,7 @@ export function App({ onGoHome }: AppProps) {
 
   const handleGitDiscardItem = useCallback(
     (rootID: string, item: GitStatusItem) =>
-      runGitAction(rootID, "discard", () => discardGitItem(rootID, item), {
+      runGitAction(rootID, "discard", (subrepo) => discardGitItem(rootID, item, subrepo), {
         refreshHistory: false,
         clearDiff: true,
       }),
@@ -8306,13 +8495,15 @@ export function App({ onGoHome }: AppProps) {
     if (currentRoot && nextRootIds.includes(currentRoot)) {
       const prevMeta = previousRootById[currentRoot];
       const nextMeta = nextRootById[currentRoot];
+      const prevEffectiveSub = resolveEffectiveSubRepo(prevMeta, activeSubRepoByRootRef.current[currentRoot]);
+      const nextEffectiveSub = resolveEffectiveSubRepo(nextMeta, activeSubRepoByRootRef.current[currentRoot]);
+      setGitSubRepoForRoot(currentRoot, nextEffectiveSub);
       const becameVcsRepo =
-        (nextMeta?.is_git_repo === true || nextMeta?.is_svn_repo === true) &&
-        prevMeta?.is_git_repo !== true &&
-        prevMeta?.is_svn_repo !== true;
+        managedRootHasVcs(nextMeta) &&
+        (!managedRootHasVcs(prevMeta) || prevEffectiveSub !== nextEffectiveSub);
       if (becameVcsRepo) {
-        void refreshGitStatus(currentRoot);
-        void refreshGitHistory(currentRoot);
+        void refreshGitStatus(currentRoot, nextEffectiveSub);
+        void refreshGitHistory(currentRoot, { subrepo: nextEffectiveSub });
       }
       return;
     }
@@ -9647,9 +9838,10 @@ export function App({ onGoHome }: AppProps) {
 
   const gitFileStatsByPath = useMemo<Record<string, GitFileStat>>(() => {
     const items = gitStatus?.items || [];
+    const activeSub = currentRootId ? getEffectiveSubRepo(currentRootId) : "";
     return Object.fromEntries(
       items.map((item) => [
-        item.path,
+        joinSubRepoPath(activeSub, item.path),
         {
           status: item.status,
           additions: item.additions,
@@ -9657,7 +9849,7 @@ export function App({ onGoHome }: AppProps) {
         },
       ]),
     );
-  }, [gitStatus]);
+  }, [activeSubRepoByRoot, currentRootId, getEffectiveSubRepo, gitStatus]);
 
   useEffect(() => {
     if (!currentRootId) return;
@@ -9710,15 +9902,19 @@ export function App({ onGoHome }: AppProps) {
       return;
     }
     const rootMeta = managedRootByIdRef.current[currentRootId];
-    if (rootMeta?.is_git_repo !== true && rootMeta?.is_svn_repo !== true) {
+    if (!managedRootHasVcs(rootMeta)) {
       return;
     }
-    if (!gitStatusByRoot[currentRootId] && !gitStatusLoadingByRoot[currentRootId]) {
-      void refreshGitStatus(currentRootId);
-      void refreshGitHistory(currentRootId);
+    const effectiveSub = getEffectiveSubRepo(currentRootId, rootMeta);
+    const scopeKey = gitSubRepoScopeKey(currentRootId, effectiveSub);
+    if (!gitStatusByRoot[scopeKey] && !gitStatusLoadingByRoot[scopeKey]) {
+      void refreshGitStatus(currentRootId, effectiveSub);
+      void refreshGitHistory(currentRootId, { subrepo: effectiveSub });
     }
   }, [
+    activeSubRepoByRoot,
     currentRootId,
+    getEffectiveSubRepo,
     gitStatusByRoot,
     gitStatusLoadingByRoot,
     projectTreeTab,
@@ -10310,10 +10506,12 @@ export function App({ onGoHome }: AppProps) {
           return;
         }
         const changedDiffPath = gitDiff?.path || "";
+        const changedDiffDisplayPath = gitDiff?.display_path || changedDiffPath;
         if (
           rootID === currentRootIdRef.current &&
           changedDiffPath &&
-          paths.includes(changedDiffPath)
+          (paths.includes(changedDiffDisplayPath) || paths.includes(changedDiffPath)) &&
+          (!gitDiff?.subrepo || gitDiff.subrepo === getEffectiveSubRepo(rootID))
         ) {
           const target = next.items.find(
             (item) => item.path === changedDiffPath,
@@ -10324,6 +10522,7 @@ export function App({ onGoHome }: AppProps) {
           }
           void fetchGitDiff(rootID, changedDiffPath, {
             cacheSignature: buildGitDiffCacheSignature(target),
+            subrepo: gitDiff?.subrepo,
           })
             .then(setGitDiff)
             .catch((err) => {
@@ -13064,70 +13263,161 @@ export function App({ onGoHome }: AppProps) {
     );
   };
   const renderRootGitContent = (root: string): React.ReactNode => {
-    const rootGitStatus = root === currentRootId ? gitStatus : gitStatusByRoot[root] || null;
-    const rootGitHistory = root === currentRootId ? gitHistory : gitHistoryByRoot[root] || null;
-    const rootGitStatusLoading =
-      root === currentRootId ? gitStatusLoading : gitStatusLoadingByRoot[root] === true;
-    const rootGitHistoryLoading =
-      root === currentRootId ? gitHistoryLoading : gitHistoryLoadingByRoot[root] === true;
-    const rootGitStatusAvailable = rootGitStatus?.available === true;
-    const rootGitHistoryAvailable = rootGitHistory?.available === true;
-    const rootGitStatusExpanded = gitStatusExpandedByRoot[root] !== false;
-    const rootGitHistoryExpandedCommits = gitHistoryExpandedByRoot[root] || {};
-    const rootShouldRenderGitPanel = rootGitStatusLoading || rootGitStatusAvailable;
-    const rootShouldRenderGitHistoryPanel =
-      rootGitHistoryLoading || (rootGitHistoryAvailable && (rootGitHistory?.items.length || 0) > 0);
     const rootMeta = managedRootByIdRef.current[root];
-    if (rootMeta?.is_git_repo !== true && rootMeta?.is_svn_repo !== true) {
+    if (!managedRootHasVcs(rootMeta)) {
       return (
         <div style={{ padding: "8px 4px", fontSize: "12px", color: "var(--text-secondary)" }}>
           {t("git.notRepository")}
         </div>
       );
     }
+    const subRepos = normalizeSubRepos(rootMeta?.sub_repos);
+    const activeSubRepo = resolveEffectiveSubRepo(rootMeta, activeSubRepoByRoot[root]);
+    const isWrapperWithSubRepos =
+      rootMeta?.is_git_repo !== true && rootMeta?.is_svn_repo !== true && subRepos.length > 0;
+    const scopeKey = gitSubRepoScopeKey(root, activeSubRepo);
+    const rootGitStatus = gitStatusByRoot[scopeKey] || null;
+    const rootGitHistory = gitHistoryByRoot[scopeKey] || null;
+    const rootGitStatusLoading = gitStatusLoadingByRoot[scopeKey] === true;
+    const rootGitHistoryLoading = gitHistoryLoadingByRoot[scopeKey] === true;
+    const rootGitStatusAvailable = rootGitStatus?.available === true;
+    const rootGitHistoryAvailable = rootGitHistory?.available === true;
+    const rootGitStatusExpanded = gitStatusExpandedByRoot[scopeKey] !== false;
+    const rootGitHistoryExpandedCommits = gitHistoryExpandedByRoot[scopeKey] || {};
+    const rootShouldRenderGitPanel = rootGitStatusLoading || rootGitStatusAvailable;
+    const rootShouldRenderGitHistoryPanel =
+      rootGitHistoryLoading || (rootGitHistoryAvailable && (rootGitHistory?.items.length || 0) > 0);
+    const effectiveVcsKind =
+      rootGitHistory?.vcs_kind || rootGitStatus?.vcs_kind || resolveEffectiveVcsKind(rootMeta, activeSubRepo);
+
+    const subRepoSwitcher = isWrapperWithSubRepos ? (
+      <div
+        role="tablist"
+        aria-label={t("git.subReposLabel")}
+        style={{
+          display: "flex",
+          flexWrap: "wrap",
+          gap: "5px",
+          padding: "0 2px",
+        }}
+      >
+        {subRepos.map((sub) => {
+          const active = sub.path === activeSubRepo;
+          const subScopeKey = gitSubRepoScopeKey(root, sub.path);
+          const cachedSubStatus = gitStatusByRoot[subScopeKey];
+          const dirtyCount = cachedSubStatus?.available === true ? cachedSubStatus.dirty_count : 0;
+          const isSubSvn = sub.vcs_kind === "svn" || sub.is_svn_repo === true;
+          return (
+            <button
+              key={sub.path}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              title={sub.path}
+              onClick={() => selectSubRepoForRoot(root, sub.path)}
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "4px",
+                height: "24px",
+                padding: "0 8px",
+                borderRadius: "7px",
+                border: active ? "1px solid var(--accent-color)" : "1px solid var(--border-color)",
+                background: active ? "var(--selection-bg)" : "transparent",
+                color: active ? "var(--accent-color)" : "var(--text-primary)",
+                fontSize: "11px",
+                fontWeight: active ? 600 : 500,
+                cursor: "pointer",
+                maxWidth: "100%",
+              }}
+            >
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: "110px" }}>
+                {sub.name}
+              </span>
+              <span
+                style={{
+                  fontSize: "9px",
+                  fontWeight: 700,
+                  padding: "0 4px",
+                  borderRadius: "4px",
+                  background: isSubSvn ? "rgba(14, 116, 144, 0.12)" : "rgba(59, 130, 246, 0.12)",
+                  color: isSubSvn ? "#0e7490" : "#2563eb",
+                  flexShrink: 0,
+                }}
+              >
+                {isSubSvn ? "SVN" : "Git"}
+              </span>
+              {dirtyCount > 0 ? (
+                <span
+                  style={{
+                    fontSize: "10px",
+                    fontWeight: 700,
+                    fontVariantNumeric: "tabular-nums",
+                    color: active ? "var(--accent-color)" : "var(--text-secondary)",
+                    flexShrink: 0,
+                  }}
+                >
+                  {dirtyCount}
+                </span>
+              ) : null}
+            </button>
+          );
+        })}
+      </div>
+    ) : null;
+
     if (!rootGitStatus && !rootGitHistory && !rootGitStatusLoading && !rootGitHistoryLoading) {
-      if (projectTreeTab === "git" && !autoFetchedGitRootsRef.current.has(root)) {
-        autoFetchedGitRootsRef.current.add(root);
+      if (projectTreeTab === "git" && !autoFetchedGitRootsRef.current.has(scopeKey)) {
+        autoFetchedGitRootsRef.current.add(scopeKey);
         queueMicrotask(() => {
-          void refreshGitStatus(root);
-          void refreshGitHistory(root);
+          void refreshGitStatus(root, activeSubRepo);
+          void refreshGitHistory(root, { subrepo: activeSubRepo });
         });
       }
       return (
-        <button
-          type="button"
-          onClick={() => {
-            void refreshGitStatus(root);
-            void refreshGitHistory(root);
-          }}
-          style={{
-            border: "none",
-            background: "transparent",
-            color: "var(--text-secondary)",
-            borderRadius: "6px",
-            padding: "8px 4px",
-            fontSize: "12px",
-            cursor: "pointer",
-            textAlign: "left",
-            width: "100%",
-          }}
-        >
-          {t("git.loadingStatus")}
-        </button>
+        <div style={{ display: "flex", flexDirection: "column", gap: "10px", minWidth: 0 }}>
+          {subRepoSwitcher}
+          <button
+            type="button"
+            onClick={() => {
+              void refreshGitStatus(root, activeSubRepo);
+              void refreshGitHistory(root, { subrepo: activeSubRepo });
+            }}
+            style={{
+              border: "none",
+              background: "transparent",
+              color: "var(--text-secondary)",
+              borderRadius: "6px",
+              padding: "8px 4px",
+              fontSize: "12px",
+              cursor: "pointer",
+              textAlign: "left",
+              width: "100%",
+            }}
+          >
+            {t("git.loadingStatus")}
+          </button>
+        </div>
       );
     }
     if (!rootGitStatusLoading && !rootGitHistoryLoading && !rootShouldRenderGitPanel && !rootShouldRenderGitHistoryPanel) {
       return (
-        <div style={{ padding: "8px 4px", fontSize: "12px", color: "var(--text-secondary)" }}>
-          {t("git.emptyChangesOrHistory")}
+        <div style={{ display: "flex", flexDirection: "column", gap: "10px", minWidth: 0 }}>
+          {subRepoSwitcher}
+          <div style={{ padding: "8px 4px", fontSize: "12px", color: "var(--text-secondary)" }}>
+            {t("git.emptyChangesOrHistory")}
+          </div>
         </div>
       );
     }
     return (
       <div style={{ display: "flex", flexDirection: "column", gap: "14px", minWidth: 0 }}>
+        {subRepoSwitcher}
         {rootShouldRenderGitPanel ? (
           <GitStatusPanel
+            key={scopeKey}
             rootId={root}
+            subrepo={activeSubRepo || undefined}
             status={rootGitStatus}
             loading={rootGitStatusLoading}
             compact
@@ -13136,19 +13426,19 @@ export function App({ onGoHome }: AppProps) {
               if (!root) {
                 return;
               }
-              setGitStatusExpandedByRoot((prev) => ({ ...prev, [root]: expanded }));
+              setGitStatusExpandedByRoot((prev) => ({ ...prev, [scopeKey]: expanded }));
             }}
             onSelectItem={(item) => {
               if (!root) {
                 return;
               }
-              void openGitDiff(root, item);
+              void openGitDiff(root, item, { subrepo: activeSubRepo || undefined });
             }}
             onOpenItem={(item) => {
               if (!root || item.is_dir === true) {
                 return;
               }
-              actionHandlers.open({ path: item.path, root });
+              actionHandlers.open({ path: joinSubRepoPath(activeSubRepo, item.path), root });
             }}
             onDiscardItem={(item) => {
               if (!root) {
@@ -13192,8 +13482,10 @@ export function App({ onGoHome }: AppProps) {
         ) : null}
         {rootShouldRenderGitHistoryPanel ? (
           <GitHistoryPanel
+            key={scopeKey}
             rootId={root}
-            vcsKind={rootGitHistory?.vcs_kind || rootGitStatus?.vcs_kind || rootMeta?.vcs_kind}
+            subrepo={activeSubRepo || undefined}
+            vcsKind={effectiveVcsKind}
             items={rootGitHistory?.items || []}
             loading={rootGitHistoryLoading}
             loadingMore={gitHistoryLoadingMore}
@@ -13205,10 +13497,10 @@ export function App({ onGoHome }: AppProps) {
                 return;
               }
               setGitHistoryExpandedByRoot((prev) => {
-                const current = prev[root] || {};
+                const current = prev[scopeKey] || {};
                 return {
                   ...prev,
-                  [root]: {
+                  [scopeKey]: {
                     ...current,
                     [hash]: current[hash] !== true,
                   },
@@ -13222,7 +13514,7 @@ export function App({ onGoHome }: AppProps) {
               if (!root) {
                 return;
               }
-              void openGitCommitDiff(root, commit, item);
+              void openGitCommitDiff(root, commit, item, activeSubRepo || undefined);
             }}
           />
         ) : null}

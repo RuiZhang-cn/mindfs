@@ -12,7 +12,8 @@ import (
 )
 
 type ListGitBranchesInput struct {
-	RootID string
+	RootID  string
+	SubRepo string
 }
 
 type ListGitBranchesOutput struct {
@@ -28,7 +29,11 @@ func (s *Service) ListGitBranches(ctx context.Context, in ListGitBranchesInput) 
 	if err != nil {
 		return ListGitBranchesOutput{}, err
 	}
-	result, err := gitview.ListBranches(ctx, root.RootPath)
+	targetRoot, _, err := ResolveSubRepoRoot(root, in.SubRepo)
+	if err != nil {
+		return ListGitBranchesOutput{}, err
+	}
+	result, err := gitview.ListBranches(ctx, targetRoot.RootPath)
 	if err != nil {
 		return ListGitBranchesOutput{}, err
 	}
@@ -36,8 +41,9 @@ func (s *Service) ListGitBranches(ctx context.Context, in ListGitBranchesInput) 
 }
 
 type CheckoutGitBranchInput struct {
-	RootID string
-	Branch string
+	RootID  string
+	SubRepo string
+	Branch  string
 }
 
 type CheckoutGitBranchOutput struct {
@@ -52,14 +58,18 @@ func (s *Service) CheckoutGitBranch(ctx context.Context, in CheckoutGitBranchInp
 	if err != nil {
 		return CheckoutGitBranchOutput{}, err
 	}
+	targetRoot, _, err := ResolveSubRepoRoot(root, in.SubRepo)
+	if err != nil {
+		return CheckoutGitBranchOutput{}, err
+	}
 	branch := strings.TrimSpace(in.Branch)
 	if branch == "" {
 		return CheckoutGitBranchOutput{}, errors.New("branch required")
 	}
-	if err := gitview.CheckoutBranch(ctx, root.RootPath, branch); err != nil {
+	if err := gitview.CheckoutBranch(ctx, targetRoot.RootPath, branch); err != nil {
 		return CheckoutGitBranchOutput{}, err
 	}
-	status, err := gitview.InspectStatus(ctx, root.RootPath)
+	status, err := gitview.InspectStatus(ctx, targetRoot.RootPath)
 	if err != nil {
 		return CheckoutGitBranchOutput{}, err
 	}
@@ -68,6 +78,7 @@ func (s *Service) CheckoutGitBranch(ctx context.Context, in CheckoutGitBranchInp
 
 type GitActionInput struct {
 	RootID  string
+	SubRepo string
 	Path    string
 	Status  string
 	Message string
@@ -79,7 +90,7 @@ type GitActionOutput struct {
 }
 
 func (s *Service) GitPull(ctx context.Context, in GitActionInput) (GitActionOutput, error) {
-	root, err := s.gitActionRoot(in.RootID)
+	root, err := s.gitActionRoot(in.RootID, in.SubRepo)
 	if err != nil {
 		return GitActionOutput{}, err
 	}
@@ -91,7 +102,7 @@ func (s *Service) GitPull(ctx context.Context, in GitActionInput) (GitActionOutp
 }
 
 func (s *Service) GitPush(ctx context.Context, in GitActionInput) (GitActionOutput, error) {
-	root, err := s.gitActionRoot(in.RootID)
+	root, err := s.gitActionRoot(in.RootID, in.SubRepo)
 	if err != nil {
 		return GitActionOutput{}, err
 	}
@@ -103,7 +114,7 @@ func (s *Service) GitPush(ctx context.Context, in GitActionInput) (GitActionOutp
 }
 
 func (s *Service) GitCommit(ctx context.Context, in GitActionInput) (GitActionOutput, error) {
-	root, err := s.gitActionRoot(in.RootID)
+	root, err := s.gitActionRoot(in.RootID, in.SubRepo)
 	if err != nil {
 		return GitActionOutput{}, err
 	}
@@ -115,7 +126,7 @@ func (s *Service) GitCommit(ctx context.Context, in GitActionInput) (GitActionOu
 }
 
 func (s *Service) GitStagePath(ctx context.Context, in GitActionInput) (GitActionOutput, error) {
-	root, err := s.gitActionRoot(in.RootID)
+	root, err := s.gitActionRoot(in.RootID, in.SubRepo)
 	if err != nil {
 		return GitActionOutput{}, err
 	}
@@ -127,7 +138,7 @@ func (s *Service) GitStagePath(ctx context.Context, in GitActionInput) (GitActio
 }
 
 func (s *Service) GitUnstagePath(ctx context.Context, in GitActionInput) (GitActionOutput, error) {
-	root, err := s.gitActionRoot(in.RootID)
+	root, err := s.gitActionRoot(in.RootID, in.SubRepo)
 	if err != nil {
 		return GitActionOutput{}, err
 	}
@@ -139,7 +150,7 @@ func (s *Service) GitUnstagePath(ctx context.Context, in GitActionInput) (GitAct
 }
 
 func (s *Service) GitDiscardPath(ctx context.Context, in GitActionInput) (GitActionOutput, error) {
-	root, err := s.gitActionRoot(in.RootID)
+	root, err := s.gitActionRoot(in.RootID, in.SubRepo)
 	if err != nil {
 		return GitActionOutput{}, err
 	}
@@ -150,7 +161,7 @@ func (s *Service) GitDiscardPath(ctx context.Context, in GitActionInput) (GitAct
 	return GitActionOutput{Output: result.Output, Status: result.Status}, nil
 }
 
-func (s *Service) gitActionRoot(rootID string) (fs.RootInfo, error) {
+func (s *Service) gitActionRoot(rootID, subrepo string) (fs.RootInfo, error) {
 	if err := s.ensureRegistry(); err != nil {
 		return fs.RootInfo{}, err
 	}
@@ -158,7 +169,11 @@ func (s *Service) gitActionRoot(rootID string) (fs.RootInfo, error) {
 	if err != nil {
 		return fs.RootInfo{}, err
 	}
-	return root, nil
+	targetRoot, _, err := ResolveSubRepoRoot(root, subrepo)
+	if err != nil {
+		return fs.RootInfo{}, err
+	}
+	return targetRoot, nil
 }
 
 type ListGitWorktreesInput struct {

@@ -439,6 +439,7 @@ export const enUS = {
   "git.svnStatusMissing": "Missing",
   "git.svnStatusConflicted": "Conflicted",
   "git.svnStatusUnversioned": "Unversioned",
+  "git.subReposLabel": "Child repositories",
 
   "taskTemplate.close": "Close",
   "taskTemplate.createTitle": "Create task template",

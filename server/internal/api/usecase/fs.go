@@ -236,6 +236,7 @@ type ReadFileOutput struct {
 type GitStatusInput struct {
 	RootID   string
 	RootPath string
+	SubRepo  string
 }
 
 type GitStatusOutput struct {
@@ -245,6 +246,7 @@ type GitStatusOutput struct {
 type GitDiffInput struct {
 	RootID   string
 	RepoPath string
+	SubRepo  string
 	Path     string
 }
 
@@ -254,6 +256,7 @@ type GitDiffOutput struct {
 
 type GitHistoryInput struct {
 	RootID       string
+	SubRepo      string
 	Limit        int
 	BeforeCommit string
 	AfterCommit  string
@@ -264,8 +267,9 @@ type GitHistoryOutput struct {
 }
 
 type GitCommitFilesInput struct {
-	RootID string
-	Commit string
+	RootID  string
+	SubRepo string
+	Commit  string
 }
 
 type GitCommitFilesOutput struct {
@@ -273,9 +277,33 @@ type GitCommitFilesOutput struct {
 }
 
 type GitCommitDiffInput struct {
-	RootID string
-	Commit string
-	Path   string
+	RootID  string
+	SubRepo string
+	Commit  string
+	Path    string
+}
+
+// ResolveSubRepoRoot validates an optional direct depth-1 child repository
+// folder name under root and returns a scoped RootInfo for that child.
+func ResolveSubRepoRoot(root fs.RootInfo, subrepo string) (fs.RootInfo, string, error) {
+	trimmed := strings.TrimSpace(subrepo)
+	if trimmed == "" || trimmed == "." {
+		return root, "", nil
+	}
+	norm, err := root.NormalizePath(trimmed)
+	if err != nil {
+		return fs.RootInfo{}, "", errors.New("invalid subrepo")
+	}
+	norm = strings.Trim(filepath.ToSlash(norm), "/")
+	if norm == "" || norm == "." || norm == ".." || strings.HasPrefix(norm, ".") || strings.Contains(norm, "/") {
+		return fs.RootInfo{}, "", errors.New("invalid subrepo")
+	}
+	abs := filepath.Join(root.RootPath, filepath.FromSlash(norm))
+	info, err := os.Lstat(abs)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return fs.RootInfo{}, "", errors.New("subrepo directory not found")
+	}
+	return fs.NewRootInfo(root.ID, root.Name, abs), norm, nil
 }
 
 type GitCommitDiffOutput struct {
@@ -350,7 +378,11 @@ func (s *Service) GetGitStatus(ctx context.Context, in GitStatusInput) (GitStatu
 	if err != nil {
 		return GitStatusOutput{}, err
 	}
-	status, err := gitview.InspectStatus(ctx, root.RootPath)
+	targetRoot, _, err := ResolveSubRepoRoot(root, in.SubRepo)
+	if err != nil {
+		return GitStatusOutput{}, err
+	}
+	status, err := gitview.InspectStatus(ctx, targetRoot.RootPath)
 	if err != nil {
 		return GitStatusOutput{}, err
 	}
@@ -371,25 +403,39 @@ func (s *Service) GetGitDiff(ctx context.Context, in GitDiffInput) (GitDiffOutpu
 	path := strings.TrimSpace(in.Path)
 	repoPath := strings.TrimSpace(in.RepoPath)
 	rootPath := root.RootPath
+	cleanSub := ""
+	metaPath := path
 	if repoPath != "" {
 		if !filepath.IsAbs(repoPath) {
 			return GitDiffOutput{}, errors.New("repo path must be absolute")
 		}
 		rootPath = filepath.Clean(repoPath)
 	} else {
-		var err error
-		path, err = root.NormalizePath(path)
+		var targetRoot fs.RootInfo
+		targetRoot, cleanSub, err = ResolveSubRepoRoot(root, in.SubRepo)
 		if err != nil {
 			return GitDiffOutput{}, err
+		}
+		rootPath = targetRoot.RootPath
+		path, err = targetRoot.NormalizePath(path)
+		if err != nil {
+			return GitDiffOutput{}, err
+		}
+		metaPath = path
+		if cleanSub != "" {
+			metaPath = cleanSub + "/" + path
 		}
 	}
 	diff, err := gitview.ReadDiff(ctx, rootPath, path)
 	if err != nil {
 		return GitDiffOutput{}, err
 	}
+	if cleanSub != "" {
+		diff.DisplayPath = cleanSub + "/" + diff.Path
+	}
 	var meta []fs.FileMetaEntry
 	if repoPath == "" || sameManagedDirPath(repoPath, root.RootPath) {
-		if value, err := root.GetFileMeta(path); err == nil {
+		if value, err := root.GetFileMeta(metaPath); err == nil {
 			meta = value
 		}
 	}
@@ -405,7 +451,11 @@ func (s *Service) GetGitHistory(ctx context.Context, in GitHistoryInput) (GitHis
 	if err != nil {
 		return GitHistoryOutput{}, err
 	}
-	history, err := gitview.ListHistory(ctx, root.RootPath, in.Limit, in.BeforeCommit, in.AfterCommit)
+	targetRoot, _, err := ResolveSubRepoRoot(root, in.SubRepo)
+	if err != nil {
+		return GitHistoryOutput{}, err
+	}
+	history, err := gitview.ListHistory(ctx, targetRoot.RootPath, in.Limit, in.BeforeCommit, in.AfterCommit)
 	if err != nil {
 		return GitHistoryOutput{}, err
 	}
@@ -420,10 +470,14 @@ func (s *Service) GetGitCommitFiles(ctx context.Context, in GitCommitFilesInput)
 	if err != nil {
 		return GitCommitFilesOutput{}, err
 	}
+	targetRoot, _, err := ResolveSubRepoRoot(root, in.SubRepo)
+	if err != nil {
+		return GitCommitFilesOutput{}, err
+	}
 	if strings.TrimSpace(in.Commit) == "" {
 		return GitCommitFilesOutput{}, errors.New("commit required")
 	}
-	files, err := gitview.ListCommitFiles(ctx, root.RootPath, in.Commit)
+	files, err := gitview.ListCommitFiles(ctx, targetRoot.RootPath, in.Commit)
 	if err != nil {
 		return GitCommitFilesOutput{}, err
 	}
@@ -438,21 +492,30 @@ func (s *Service) GetGitCommitDiff(ctx context.Context, in GitCommitDiffInput) (
 	if err != nil {
 		return GitCommitDiffOutput{}, err
 	}
+	targetRoot, cleanSub, err := ResolveSubRepoRoot(root, in.SubRepo)
+	if err != nil {
+		return GitCommitDiffOutput{}, err
+	}
 	if strings.TrimSpace(in.Commit) == "" {
 		return GitCommitDiffOutput{}, errors.New("commit required")
 	}
 	if strings.TrimSpace(in.Path) == "" {
 		return GitCommitDiffOutput{}, errors.New("path required")
 	}
-	path, err := root.NormalizePath(in.Path)
+	path, err := targetRoot.NormalizePath(in.Path)
 	if err != nil {
 		return GitCommitDiffOutput{}, err
 	}
-	diff, err := gitview.ReadCommitDiff(ctx, root.RootPath, in.Commit, path)
+	diff, err := gitview.ReadCommitDiff(ctx, targetRoot.RootPath, in.Commit, path)
 	if err != nil {
 		return GitCommitDiffOutput{}, err
 	}
-	meta, err := root.GetFileMeta(path)
+	metaPath := path
+	if cleanSub != "" {
+		diff.DisplayPath = cleanSub + "/" + diff.Path
+		metaPath = cleanSub + "/" + path
+	}
+	meta, err := root.GetFileMeta(metaPath)
 	if err != nil {
 		meta = nil
 	}

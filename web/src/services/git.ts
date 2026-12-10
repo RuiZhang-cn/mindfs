@@ -1,14 +1,47 @@
 import { appURL } from "./base";
 import { protectedJSON } from "./api";
 import { getCachedGitDiff, setCachedGitDiff, type CachedGitDiffPayload } from "./file";
+import {
+  gitSubRepoScopeKey,
+  isGitScopeKeyForRoot,
+  joinSubRepoPath,
+  normalizeSubRepoName,
+  normalizeVcsKind,
+  type SubRepoInfo,
+  type VcsKind,
+} from "./gitSubRepos";
+
+export { normalizeVcsKind, type SubRepoInfo, type VcsKind };
 
 // "?" (unversioned), "!" (missing) and "U" (conflicted) are SVN-only codes.
 export type GitStatusCode = "M" | "A" | "D" | "R" | "??" | "?" | "!" | "U";
 
-export type VcsKind = "git" | "svn";
+const activeSubRepoByRoot = new Map<string, string>();
 
-export function normalizeVcsKind(value: unknown): VcsKind | undefined {
-  return value === "git" || value === "svn" ? value : undefined;
+export function setGitSubRepoForRoot(rootId: string, subrepo?: string | null): void {
+  const root = String(rootId || "").trim();
+  if (!root) return;
+  const normalized = normalizeSubRepoName(subrepo);
+  if (normalized) {
+    activeSubRepoByRoot.set(root, normalized);
+  } else {
+    activeSubRepoByRoot.delete(root);
+  }
+}
+
+export function getGitSubRepoForRoot(rootId: string): string {
+  return activeSubRepoByRoot.get(String(rootId || "").trim()) || "";
+}
+
+export function clearGitSubRepoForRoot(rootId: string): void {
+  activeSubRepoByRoot.delete(String(rootId || "").trim());
+}
+
+function resolveSubRepoArg(rootId: string, explicitSubRepo?: string | null): string {
+  if (explicitSubRepo !== undefined) {
+    return normalizeSubRepoName(explicitSubRepo);
+  }
+  return getGitSubRepoForRoot(rootId);
 }
 
 const SVN_REVISION_PATTERN = /^r\d+$/;
@@ -49,6 +82,7 @@ export type GitDiffPayload = CachedGitDiffPayload & {
   deletions: number;
   content: string;
   vcs_kind?: VcsKind;
+  subrepo?: string;
   commit?: string;
   base_head?: string;
   target_head?: string;
@@ -145,8 +179,13 @@ function normalizeGitActionPayload(payload: any): GitActionPayload {
   };
 }
 
-export async function fetchGitStatus(rootId: string): Promise<GitStatusPayload> {
-  const payload = await protectedJSON<any>(appURL("/api/git/status", new URLSearchParams({ root: rootId })));
+export async function fetchGitStatus(rootId: string, subrepo?: string): Promise<GitStatusPayload> {
+  const effectiveSub = resolveSubRepoArg(rootId, subrepo);
+  const params = new URLSearchParams({ root: rootId });
+  if (effectiveSub) {
+    params.set("subrepo", effectiveSub);
+  }
+  const payload = await protectedJSON<any>(appURL("/api/git/status", params));
   return normalizeGitStatusPayload(payload);
 }
 
@@ -286,8 +325,9 @@ function mergeHistoryItems(existing: GitHistoryItem[], next: GitHistoryItem[]): 
   return merged;
 }
 
-export function getCachedGitHistory(rootId: string): GitHistoryPayload | null {
-  const cached = getHistoryCacheEntry(rootId);
+export function getCachedGitHistory(rootId: string, subrepo?: string): GitHistoryPayload | null {
+  const scopeKey = gitSubRepoScopeKey(rootId, resolveSubRepoArg(rootId, subrepo));
+  const cached = getHistoryCacheEntry(scopeKey);
   if (!cached) {
     return null;
   }
@@ -300,8 +340,13 @@ export function getCachedGitHistory(rootId: string): GitHistoryPayload | null {
   };
 }
 
-export function getCachedGitHistoryHead(rootId: string, limit = DEFAULT_HISTORY_LIMIT): GitHistoryPayload | null {
-  const cached = getHistoryCacheEntry(rootId);
+export function getCachedGitHistoryHead(
+  rootId: string,
+  limit = DEFAULT_HISTORY_LIMIT,
+  subrepo?: string,
+): GitHistoryPayload | null {
+  const scopeKey = gitSubRepoScopeKey(rootId, resolveSubRepoArg(rootId, subrepo));
+  const cached = getHistoryCacheEntry(scopeKey);
   if (!cached) {
     return null;
   }
@@ -314,14 +359,15 @@ export function getCachedGitHistoryHead(rootId: string, limit = DEFAULT_HISTORY_
   };
 }
 
-export function clearGitHistoryCache(rootId?: string): void {
-  if (rootId) {
-    gitHistoryListCache.delete(rootId);
+export function clearGitHistoryCache(rootId?: string, subrepo?: string): void {
+  const scopeKey = rootId ? gitSubRepoScopeKey(rootId, resolveSubRepoArg(rootId, subrepo)) : undefined;
+  if (scopeKey) {
+    gitHistoryListCache.delete(scopeKey);
     if (canUseStorage()) {
-      window.localStorage.removeItem(historyListStorageKey(rootId));
+      window.localStorage.removeItem(historyListStorageKey(scopeKey));
     }
-    removeStorageByPrefix(`${COMMIT_FILES_STORAGE_PREFIX}${encodeURIComponent(rootId)}:`);
-    removeStorageByPrefix(`${COMMIT_DIFF_STORAGE_PREFIX}${encodeURIComponent(rootId)}:`);
+    removeStorageByPrefix(`${COMMIT_FILES_STORAGE_PREFIX}${encodeURIComponent(scopeKey)}:`);
+    removeStorageByPrefix(`${COMMIT_DIFF_STORAGE_PREFIX}${encodeURIComponent(scopeKey)}:`);
   } else {
     gitHistoryListCache.clear();
     removeStorageByPrefix(HISTORY_LIST_STORAGE_PREFIX);
@@ -330,7 +376,35 @@ export function clearGitHistoryCache(rootId?: string): void {
   }
   const clearMap = (cache: Map<string, unknown>) => {
     for (const key of Array.from(cache.keys())) {
-      if (!rootId || key.startsWith(`${rootId}:`)) {
+      if (!scopeKey || key.startsWith(`${scopeKey}:`)) {
+        cache.delete(key);
+      }
+    }
+  };
+  clearMap(gitHistoryInflight as Map<string, unknown>);
+  clearMap(gitCommitFilesCache as Map<string, unknown>);
+  clearMap(gitCommitFilesInflight as Map<string, unknown>);
+  clearMap(gitCommitDiffCache as Map<string, unknown>);
+  clearMap(gitCommitDiffInflight as Map<string, unknown>);
+}
+
+export function clearGitHistoryCacheForRoot(rootId: string): void {
+  const root = String(rootId || "").trim();
+  if (!root) {
+    return;
+  }
+  for (const key of Array.from(gitHistoryListCache.keys())) {
+    if (isGitScopeKeyForRoot(key, root)) {
+      gitHistoryListCache.delete(key);
+    }
+  }
+  removeStorageByPrefix(`${HISTORY_LIST_STORAGE_PREFIX}${encodeURIComponent(root)}`);
+  removeStorageByPrefix(`${COMMIT_FILES_STORAGE_PREFIX}${encodeURIComponent(root)}`);
+  removeStorageByPrefix(`${COMMIT_DIFF_STORAGE_PREFIX}${encodeURIComponent(root)}`);
+  const clearMap = (cache: Map<string, unknown>) => {
+    for (const key of Array.from(cache.keys())) {
+      const scopePart = key.split(":")[0] || "";
+      if (isGitScopeKeyForRoot(scopePart, root)) {
         cache.delete(key);
       }
     }
@@ -344,12 +418,14 @@ export function clearGitHistoryCache(rootId?: string): void {
 
 export async function fetchGitHistory(
   rootId: string,
-  options?: { beforeCommit?: string; afterCommit?: string; limit?: number; force?: boolean },
+  options?: { beforeCommit?: string; afterCommit?: string; limit?: number; force?: boolean; subrepo?: string },
 ): Promise<GitHistoryPayload> {
   const limit = options?.limit || DEFAULT_HISTORY_LIMIT;
   const beforeCommit = options?.beforeCommit || "";
   const afterCommit = options?.afterCommit || "";
-  const cached = getHistoryCacheEntry(rootId);
+  const effectiveSub = resolveSubRepoArg(rootId, options?.subrepo);
+  const scopeKey = gitSubRepoScopeKey(rootId, effectiveSub);
+  const cached = getHistoryCacheEntry(scopeKey);
   if (!options?.force && !beforeCommit && !afterCommit && cached) {
     return {
       available: true,
@@ -369,34 +445,35 @@ export async function fetchGitHistory(
     }
   }
 
-  const key = `${rootId}:${beforeCommit}:${afterCommit}:${limit}`;
+  const key = `${scopeKey}:${beforeCommit}:${afterCommit}:${limit}`;
   const inflight = gitHistoryInflight.get(key);
   if (inflight) {
     return inflight;
   }
+  const params = new URLSearchParams({
+    root: rootId,
+    limit: String(limit),
+    ...(beforeCommit ? { before_commit: beforeCommit } : {}),
+    ...(afterCommit ? { after_commit: afterCommit } : {}),
+  });
+  if (effectiveSub) {
+    params.set("subrepo", effectiveSub);
+  }
   const promise = protectedJSON<any>(
-    appURL(
-      "/api/git/history",
-      new URLSearchParams({
-        root: rootId,
-        limit: String(limit),
-        ...(beforeCommit ? { before_commit: beforeCommit } : {}),
-        ...(afterCommit ? { after_commit: afterCommit } : {}),
-      }),
-    ),
+    appURL("/api/git/history", params),
   ).then((payload) => {
     const normalized = normalizeGitHistoryPayload(payload);
     if (normalized.commit_missing) {
-      clearGitHistoryCache(rootId);
+      clearGitHistoryCache(rootId, effectiveSub);
       return normalized;
     }
-    const existing = getHistoryCacheEntry(rootId);
+    const existing = getHistoryCacheEntry(scopeKey);
     if (!normalized.available) {
       return normalized;
     }
     if (!beforeCommit && !afterCommit) {
       const remoteHead = normalized.remote_head;
-      setHistoryCacheEntry(rootId, {
+      setHistoryCacheEntry(scopeKey, {
         items: applyRemoteHead(normalized.items.slice(), remoteHead),
         hasMore: normalized.has_more,
         remoteHead,
@@ -404,7 +481,7 @@ export async function fetchGitHistory(
       });
     } else if (beforeCommit) {
       const remoteHead = normalized.remote_head || existing?.remoteHead;
-      setHistoryCacheEntry(rootId, {
+      setHistoryCacheEntry(scopeKey, {
         items: applyRemoteHead(mergeHistoryItems(existing?.items || [], normalized.items), remoteHead),
         hasMore: normalized.has_more,
         remoteHead,
@@ -426,13 +503,19 @@ export async function fetchGitHistory(
   return promise;
 }
 
-export async function fetchGitCommitFiles(rootId: string, commit: string): Promise<GitCommitFilesPayload> {
-  const key = `${rootId}:${commit}`;
+export async function fetchGitCommitFiles(
+  rootId: string,
+  commit: string,
+  subrepo?: string,
+): Promise<GitCommitFilesPayload> {
+  const effectiveSub = resolveSubRepoArg(rootId, subrepo);
+  const scopeKey = gitSubRepoScopeKey(rootId, effectiveSub);
+  const key = `${scopeKey}:${commit}`;
   const cached = gitCommitFilesCache.get(key);
   if (cached) {
     return cached;
   }
-  const persisted = readStorageJSON<GitCommitFilesPayload>(commitFilesStorageKey(rootId, commit));
+  const persisted = readStorageJSON<GitCommitFilesPayload>(commitFilesStorageKey(scopeKey, commit));
   if (persisted && Array.isArray(persisted.items)) {
     gitCommitFilesCache.set(key, persisted);
     return persisted;
@@ -441,8 +524,12 @@ export async function fetchGitCommitFiles(rootId: string, commit: string): Promi
   if (inflight) {
     return inflight;
   }
+  const params = new URLSearchParams({ root: rootId, commit });
+  if (effectiveSub) {
+    params.set("subrepo", effectiveSub);
+  }
   const promise = protectedJSON<any>(
-    appURL("/api/git/commit/files", new URLSearchParams({ root: rootId, commit })),
+    appURL("/api/git/commit/files", params),
   ).then((payload) => {
     const normalized: GitCommitFilesPayload = {
       commit: typeof payload?.commit === "string" ? payload.commit : commit,
@@ -450,7 +537,7 @@ export async function fetchGitCommitFiles(rootId: string, commit: string): Promi
       items: Array.isArray(payload?.items) ? payload.items as GitStatusItem[] : [],
     };
     gitCommitFilesCache.set(key, normalized);
-    writeStorageJSON(commitFilesStorageKey(rootId, commit), normalized);
+    writeStorageJSON(commitFilesStorageKey(scopeKey, commit), normalized);
     return normalized;
   }).finally(() => {
     gitCommitFilesInflight.delete(key);
@@ -459,8 +546,13 @@ export async function fetchGitCommitFiles(rootId: string, commit: string): Promi
   return promise;
 }
 
-export async function fetchGitBranches(rootId: string): Promise<GitBranchesPayload> {
-  const payload = await protectedJSON<any>(appURL("/api/git/branches", new URLSearchParams({ root: rootId })));
+export async function fetchGitBranches(rootId: string, subrepo?: string): Promise<GitBranchesPayload> {
+  const effectiveSub = resolveSubRepoArg(rootId, subrepo);
+  const params = new URLSearchParams({ root: rootId });
+  if (effectiveSub) {
+    params.set("subrepo", effectiveSub);
+  }
+  const payload = await protectedJSON<any>(appURL("/api/git/branches", params));
   return {
     current: typeof payload?.current === "string" ? payload.current : undefined,
     branches: Array.isArray(payload?.branches)
@@ -474,65 +566,72 @@ export async function fetchGitBranches(rootId: string): Promise<GitBranchesPaylo
   };
 }
 
-export async function checkoutGitBranch(rootId: string, branch: string): Promise<GitStatusPayload> {
+export async function checkoutGitBranch(rootId: string, branch: string, subrepo?: string): Promise<GitStatusPayload> {
+  const effectiveSub = resolveSubRepoArg(rootId, subrepo);
   const payload = await protectedJSON<any>(appURL("/api/git/checkout"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ root: rootId, branch }),
+    body: JSON.stringify({ root: rootId, branch, ...(effectiveSub ? { subrepo: effectiveSub } : {}) }),
   });
   return normalizeGitStatusPayload(payload?.status || {});
 }
 
-export async function pullGit(rootId: string): Promise<GitActionPayload> {
+export async function pullGit(rootId: string, subrepo?: string): Promise<GitActionPayload> {
+  const effectiveSub = resolveSubRepoArg(rootId, subrepo);
   const payload = await protectedJSON<any>(appURL("/api/git/pull"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ root: rootId }),
+    body: JSON.stringify({ root: rootId, ...(effectiveSub ? { subrepo: effectiveSub } : {}) }),
   });
   return normalizeGitActionPayload(payload);
 }
 
-export async function pushGit(rootId: string): Promise<GitActionPayload> {
+export async function pushGit(rootId: string, subrepo?: string): Promise<GitActionPayload> {
+  const effectiveSub = resolveSubRepoArg(rootId, subrepo);
   const payload = await protectedJSON<any>(appURL("/api/git/push"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ root: rootId }),
+    body: JSON.stringify({ root: rootId, ...(effectiveSub ? { subrepo: effectiveSub } : {}) }),
   });
   return normalizeGitActionPayload(payload);
 }
 
-export async function commitGit(rootId: string, message: string): Promise<GitActionPayload> {
+export async function commitGit(rootId: string, message: string, subrepo?: string): Promise<GitActionPayload> {
+  const effectiveSub = resolveSubRepoArg(rootId, subrepo);
   const payload = await protectedJSON<any>(appURL("/api/git/commit"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ root: rootId, message }),
+    body: JSON.stringify({ root: rootId, message, ...(effectiveSub ? { subrepo: effectiveSub } : {}) }),
   });
   return normalizeGitActionPayload(payload);
 }
 
-export async function stageGitItem(rootId: string, item: Pick<GitStatusItem, "path">): Promise<GitActionPayload> {
+export async function stageGitItem(rootId: string, item: Pick<GitStatusItem, "path">, subrepo?: string): Promise<GitActionPayload> {
+  const effectiveSub = resolveSubRepoArg(rootId, subrepo);
   const payload = await protectedJSON<any>(appURL("/api/git/stage"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ root: rootId, path: item.path }),
+    body: JSON.stringify({ root: rootId, path: item.path, ...(effectiveSub ? { subrepo: effectiveSub } : {}) }),
   });
   return normalizeGitActionPayload(payload);
 }
 
-export async function unstageGitItem(rootId: string, item: Pick<GitStatusItem, "path">): Promise<GitActionPayload> {
+export async function unstageGitItem(rootId: string, item: Pick<GitStatusItem, "path">, subrepo?: string): Promise<GitActionPayload> {
+  const effectiveSub = resolveSubRepoArg(rootId, subrepo);
   const payload = await protectedJSON<any>(appURL("/api/git/unstage"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ root: rootId, path: item.path }),
+    body: JSON.stringify({ root: rootId, path: item.path, ...(effectiveSub ? { subrepo: effectiveSub } : {}) }),
   });
   return normalizeGitActionPayload(payload);
 }
 
-export async function discardGitItem(rootId: string, item: Pick<GitStatusItem, "path" | "status">): Promise<GitActionPayload> {
+export async function discardGitItem(rootId: string, item: Pick<GitStatusItem, "path" | "status">, subrepo?: string): Promise<GitActionPayload> {
+  const effectiveSub = resolveSubRepoArg(rootId, subrepo);
   const payload = await protectedJSON<any>(appURL("/api/git/discard"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ root: rootId, path: item.path, status: item.status }),
+    body: JSON.stringify({ root: rootId, path: item.path, status: item.status, ...(effectiveSub ? { subrepo: effectiveSub } : {}) }),
   });
   return normalizeGitActionPayload(payload);
 }
@@ -573,11 +672,12 @@ export async function createGitWorktree(input: {
   });
 }
 
-export async function createSvnBackup(rootId: string): Promise<SvnBackupResult> {
+export async function createSvnBackup(rootId: string, subrepo?: string): Promise<SvnBackupResult> {
+  const effectiveSub = resolveSubRepoArg(rootId, subrepo);
   const payload = await protectedJSON<any>(appURL("/api/git/svn-backup"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ root: rootId }),
+    body: JSON.stringify({ root: rootId, ...(effectiveSub ? { subrepo: effectiveSub } : {}) }),
   });
   return {
     vcs_kind: "svn",
@@ -592,8 +692,13 @@ export async function createSvnBackup(rootId: string): Promise<SvnBackupResult> 
   };
 }
 
-export async function fetchSvnBackups(rootId: string): Promise<SvnBackupListItem[]> {
-  const payload = await protectedJSON<any>(appURL("/api/git/svn-backups", new URLSearchParams({ root: rootId })));
+export async function fetchSvnBackups(rootId: string, subrepo?: string): Promise<SvnBackupListItem[]> {
+  const effectiveSub = resolveSubRepoArg(rootId, subrepo);
+  const params = new URLSearchParams({ root: rootId });
+  if (effectiveSub) {
+    params.set("subrepo", effectiveSub);
+  }
+  const payload = await protectedJSON<any>(appURL("/api/git/svn-backups", params));
   return Array.isArray(payload?.items) ? payload.items as SvnBackupListItem[] : [];
 }
 
@@ -620,36 +725,48 @@ export function buildGitDiffCacheSignature(item?: Partial<GitStatusItem> | null)
 export async function fetchGitDiff(
   rootId: string,
   path: string,
-  options?: { cacheSignature?: string; repoPath?: string },
+  options?: { cacheSignature?: string; repoPath?: string; subrepo?: string },
 ): Promise<GitDiffPayload> {
   const cacheSignature = options?.cacheSignature || "";
   const repoPath = String(options?.repoPath || "").trim();
+  const effectiveSub = repoPath ? "" : resolveSubRepoArg(rootId, options?.subrepo);
+  const diffCachePath = effectiveSub ? joinSubRepoPath(effectiveSub, path) : path;
   if (!repoPath) {
-    const cached = await getCachedGitDiff(rootId, path, cacheSignature);
+    const cached = await getCachedGitDiff(rootId, diffCachePath, cacheSignature);
     if (cached) {
-      return cached as GitDiffPayload;
+      return {
+        ...(cached as GitDiffPayload),
+        ...(effectiveSub ? { subrepo: effectiveSub } : {}),
+      };
     }
   }
 
   const params = new URLSearchParams({ root: rootId, path });
   if (repoPath) {
     params.set("repo_path", repoPath);
+  } else if (effectiveSub) {
+    params.set("subrepo", effectiveSub);
   }
   const payload = await protectedJSON<any>(appURL("/api/git/diff", params));
-  const diff = {
-    path: typeof payload?.path === "string" ? payload.path : path,
-    display_path: typeof payload?.display_path === "string" ? payload.display_path : undefined,
+  const resolvedPath = typeof payload?.path === "string" ? payload.path : path;
+  const displayPath = typeof payload?.display_path === "string" && payload.display_path
+    ? payload.display_path
+    : (effectiveSub ? joinSubRepoPath(effectiveSub, resolvedPath) : undefined);
+  const diff: GitDiffPayload = {
+    path: resolvedPath,
+    display_path: displayPath,
     old_path: typeof payload?.old_path === "string" ? payload.old_path : undefined,
     status: typeof payload?.status === "string" ? payload.status : "M",
     additions: Number(payload?.additions) || 0,
     deletions: Number(payload?.deletions) || 0,
     content: typeof payload?.content === "string" ? payload.content : "",
     vcs_kind: normalizeVcsKind(payload?.vcs_kind),
+    ...(effectiveSub ? { subrepo: effectiveSub } : {}),
     file_meta: Array.isArray(payload?.file_meta) ? payload.file_meta : [],
     source: "worktree" as const,
   };
   if (!repoPath) {
-    await setCachedGitDiff(rootId, path, diff, cacheSignature);
+    await setCachedGitDiff(rootId, diffCachePath, diff, cacheSignature);
   }
   return diff;
 }
@@ -658,14 +775,17 @@ export async function fetchGitCommitDiff(
   rootId: string,
   commit: string,
   item: Pick<GitStatusItem, "path" | "old_path" | "status" | "additions" | "deletions">,
+  subrepo?: string,
 ): Promise<GitDiffPayload> {
   const path = item.path;
-  const key = `${rootId}:${commit}:${item.old_path || ""}:${path}`;
+  const effectiveSub = resolveSubRepoArg(rootId, subrepo);
+  const scopeKey = gitSubRepoScopeKey(rootId, effectiveSub);
+  const key = `${scopeKey}:${commit}:${item.old_path || ""}:${path}`;
   const cached = gitCommitDiffCache.get(key);
   if (cached) {
     return cached;
   }
-  const persisted = readStorageJSON<GitDiffPayload>(commitDiffStorageKey(rootId, commit, item.old_path || "", path));
+  const persisted = readStorageJSON<GitDiffPayload>(commitDiffStorageKey(scopeKey, commit, item.old_path || "", path));
   if (persisted && typeof persisted.content === "string") {
     gitCommitDiffCache.set(key, persisted);
     return persisted;
@@ -674,24 +794,33 @@ export async function fetchGitCommitDiff(
   if (inflight) {
     return inflight;
   }
+  const params = new URLSearchParams({ root: rootId, commit, path });
+  if (effectiveSub) {
+    params.set("subrepo", effectiveSub);
+  }
   const promise = protectedJSON<any>(
-    appURL("/api/git/commit/diff", new URLSearchParams({ root: rootId, commit, path })),
+    appURL("/api/git/commit/diff", params),
   ).then((payload) => {
-    const diff = {
-    path: typeof payload?.path === "string" ? payload.path : path,
-    display_path: typeof payload?.display_path === "string" ? payload.display_path : undefined,
-    old_path: typeof payload?.old_path === "string" ? payload.old_path : item.old_path,
+    const resolvedPath = typeof payload?.path === "string" ? payload.path : path;
+    const displayPath = typeof payload?.display_path === "string" && payload.display_path
+      ? payload.display_path
+      : (effectiveSub ? joinSubRepoPath(effectiveSub, resolvedPath) : undefined);
+    const diff: GitDiffPayload = {
+      path: resolvedPath,
+      display_path: displayPath,
+      old_path: typeof payload?.old_path === "string" ? payload.old_path : item.old_path,
       status: typeof payload?.status === "string" ? payload.status : item.status,
       additions: Number(payload?.additions) || Number(item.additions) || 0,
       deletions: Number(payload?.deletions) || Number(item.deletions) || 0,
       content: typeof payload?.content === "string" ? payload.content : "",
       vcs_kind: normalizeVcsKind(payload?.vcs_kind),
+      ...(effectiveSub ? { subrepo: effectiveSub } : {}),
       file_meta: Array.isArray(payload?.file_meta) ? payload.file_meta : [],
       commit,
       source: "commit" as const,
     };
     gitCommitDiffCache.set(key, diff);
-    writeStorageJSON(commitDiffStorageKey(rootId, commit, item.old_path || "", path), diff);
+    writeStorageJSON(commitDiffStorageKey(scopeKey, commit, item.old_path || "", path), diff);
     return diff;
   }).finally(() => {
     gitCommitDiffInflight.delete(key);
