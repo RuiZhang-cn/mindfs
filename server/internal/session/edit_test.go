@@ -12,7 +12,7 @@ import (
 
 func TestReplaceHistoryBeforePersistsPrefixAndInvalidatesBindings(t *testing.T) {
 	ctx := context.Background()
-	m := NewManager(rootfs.NewRootInfo("edit", "edit", t.TempDir()))
+	m := newTestManager(t, rootfs.NewRootInfo("edit", "edit", t.TempDir()))
 	s, err := m.Create(ctx, CreateInput{Type: TypeChat, Agent: "codex", Name: "Keep name", TaskID: "keep-task"})
 	if err != nil {
 		t.Fatal(err)
@@ -85,7 +85,7 @@ func TestReplaceHistoryBeforePersistsPrefixAndInvalidatesBindings(t *testing.T) 
 
 func TestEditFirstMessageAndRecoverInterruptedWrite(t *testing.T) {
 	ctx := context.Background()
-	m := NewManager(rootfs.NewRootInfo("edit", "edit", t.TempDir()))
+	m := newTestManager(t, rootfs.NewRootInfo("edit", "edit", t.TempDir()))
 	s, err := m.Create(ctx, CreateInput{Type: TypeChat, Agent: "codex"})
 	if err != nil {
 		t.Fatal(err)

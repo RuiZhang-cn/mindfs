@@ -17,11 +17,19 @@ import (
 
 	"mindfs/server/internal/agent"
 	agenttypes "mindfs/server/internal/agent/types"
+	"mindfs/server/internal/commandexec"
 	rootfs "mindfs/server/internal/fs"
 	"mindfs/server/internal/preferences"
 	"mindfs/server/internal/session"
 	"mindfs/server/internal/testutil"
 )
+
+func newSessionManager(t *testing.T, root rootfs.RootInfo, opts ...session.Option) *session.Manager {
+	t.Helper()
+	m := session.NewManager(root, opts...)
+	t.Cleanup(func() { _ = m.CloseDB() })
+	return m
+}
 
 func TestFileOperations(t *testing.T) {
 	for _, directory := range []bool{false, true} {
@@ -321,9 +329,16 @@ func TestGetGitDiffUsesRepoPath(t *testing.T) {
 func TestSendCommandMessagePersistsFinalToolCallAndSuggestion(t *testing.T) {
 	rootDir := t.TempDir()
 	root := rootfs.NewRootInfo("mindfs", "mindfs", rootDir)
-	manager := session.NewManager(root)
+	manager := newSessionManager(t, root)
 	registry := &commandTestRegistry{root: root, manager: manager}
 	service := Service{Registry: registry}
+
+	// `printf` is a shell builtin on POSIX but absent from PowerShell, so pick a
+	// command this platform's shell resolves.
+	command, query := "echo mindfs-command", "echo"
+	if runtime.GOOS != "windows" {
+		command, query = "printf mindfs-command", "printf"
+	}
 
 	created, err := manager.Create(context.Background(), session.CreateInput{
 		Type: session.TypeCommand,
@@ -332,12 +347,15 @@ func TestSendCommandMessagePersistsFinalToolCallAndSuggestion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create command session: %v", err)
 	}
+	// The persistent command shell keeps its working directory inside rootDir,
+	// which blocks TempDir removal on Windows until the shell is closed.
+	t.Cleanup(func() { commandexec.CloseSession(root.ID, created.Key) })
 
 	var sawStart, sawFinal, sawDone bool
 	err = service.SendMessage(context.Background(), SendMessageInput{
 		RootID:  root.ID,
 		Key:     created.Key,
-		Content: "printf mindfs-command",
+		Content: command,
 		OnUpdate: func(event agenttypes.Event) {
 			if event.Type == agenttypes.EventTypeMessageDone {
 				sawDone = true
@@ -386,11 +404,11 @@ func TestSendCommandMessagePersistsFinalToolCallAndSuggestion(t *testing.T) {
 		t.Fatalf("aux[2] = %#v, want final command toolcall", aux[2])
 	}
 
-	candidates, err := SearchCommandSuggestions(context.Background(), manager, root.ID, "printf", 10)
+	candidates, err := SearchCommandSuggestions(context.Background(), manager, root.ID, query, 10)
 	if err != nil {
 		t.Fatalf("SearchCommandSuggestions: %v", err)
 	}
-	if len(candidates) != 1 || candidates[0].Name != "printf mindfs-command" {
+	if len(candidates) != 1 || candidates[0].Name != command {
 		t.Fatalf("candidates = %#v", candidates)
 	}
 }
@@ -399,8 +417,8 @@ func TestSearchSessionsMultiRootIncludesRootIDs(t *testing.T) {
 	ctx := context.Background()
 	rootA := rootfs.NewRootInfo("root-a", "Root A", t.TempDir())
 	rootB := rootfs.NewRootInfo("root-b", "Root B", t.TempDir())
-	managerA := session.NewManager(rootA)
-	managerB := session.NewManager(rootB)
+	managerA := newSessionManager(t, rootA)
+	managerB := newSessionManager(t, rootB)
 	registry := &multiRootSearchTestRegistry{
 		roots:    []rootfs.RootInfo{rootA, rootB},
 		managers: map[string]*session.Manager{rootA.ID: managerA, rootB.ID: managerB},
@@ -442,8 +460,8 @@ func TestSearchSessionsMultiRootAppliesGlobalLimit(t *testing.T) {
 	ctx := context.Background()
 	rootA := rootfs.NewRootInfo("root-a", "Root A", t.TempDir())
 	rootB := rootfs.NewRootInfo("root-b", "Root B", t.TempDir())
-	managerA := session.NewManager(rootA)
-	managerB := session.NewManager(rootB)
+	managerA := newSessionManager(t, rootA)
+	managerB := newSessionManager(t, rootB)
 	registry := &multiRootSearchTestRegistry{
 		roots:    []rootfs.RootInfo{rootA, rootB},
 		managers: map[string]*session.Manager{rootA.ID: managerA, rootB.ID: managerB},
@@ -476,7 +494,7 @@ func TestSearchSessionsMultiRootAppliesGlobalLimit(t *testing.T) {
 func TestListSessionsReturnsPinnedSnapshotWithAfterTime(t *testing.T) {
 	root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
 	now := time.Date(2026, 7, 30, 10, 0, 0, 0, time.UTC)
-	manager := session.NewManager(root, session.WithClock(func() time.Time { return now }))
+	manager := newSessionManager(t, root, session.WithClock(func() time.Time { return now }))
 	registry := &commandTestRegistry{root: root, manager: manager}
 	service := Service{Registry: registry}
 
@@ -529,7 +547,7 @@ func usecaseSessionKeys(items []*session.Session) []string {
 func TestSendCommandMessagePersistsCancelledSuggestion(t *testing.T) {
 	rootDir := t.TempDir()
 	root := rootfs.NewRootInfo("mindfs", "mindfs", rootDir)
-	manager := session.NewManager(root)
+	manager := newSessionManager(t, root)
 	registry := &commandTestRegistry{root: root, manager: manager}
 	service := Service{Registry: registry}
 
@@ -585,7 +603,7 @@ func TestDeleteSessionDeletesSubSessionTree(t *testing.T) {
 	ctx := context.Background()
 	rootDir := t.TempDir()
 	root := rootfs.NewRootInfo("mindfs", "mindfs", rootDir)
-	manager := session.NewManager(root)
+	manager := newSessionManager(t, root)
 	registry := &commandTestRegistry{root: root, manager: manager}
 	service := Service{Registry: registry}
 
@@ -622,7 +640,7 @@ func TestDeleteSessionDeletesSubSessionTree(t *testing.T) {
 func TestDeleteSessionKeepsChildrenAsIndependentSessions(t *testing.T) {
 	ctx := context.Background()
 	root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
-	manager := session.NewManager(root)
+	manager := newSessionManager(t, root)
 	parent, err := manager.Create(ctx, session.CreateInput{Type: session.TypeChat, Name: "parent"})
 	if err != nil {
 		t.Fatal(err)
@@ -656,7 +674,7 @@ func TestDeleteSessionKeepsChildrenAsIndependentSessions(t *testing.T) {
 	if _, err := manager.Rename(ctx, child.Key, "kept child"); err != nil {
 		t.Fatal(err)
 	}
-	for _, reader := range []*session.Manager{manager, session.NewManager(root)} {
+	for _, reader := range []*session.Manager{manager, newSessionManager(t, root)} {
 		kept, err := reader.Get(ctx, child.Key, 0)
 		if err != nil {
 			t.Fatal(err)
@@ -675,7 +693,7 @@ func TestSubSessionSyntheticDonePersistsPartialResponse(t *testing.T) {
 	ctx := context.Background()
 	rootDir := t.TempDir()
 	root := rootfs.NewRootInfo("mindfs", "mindfs", rootDir)
-	manager := session.NewManager(root)
+	manager := newSessionManager(t, root)
 	child, err := manager.Create(ctx, session.CreateInput{Type: session.TypeChat, Agent: "codex", Name: "child"})
 	if err != nil {
 		t.Fatalf("create child: %v", err)
@@ -718,7 +736,7 @@ func TestClaudeSubagentRouterCreatesChildSessionAndRoutesChunks(t *testing.T) {
 	ctx := context.Background()
 	rootDir := t.TempDir()
 	root := rootfs.NewRootInfo("mindfs", "mindfs", rootDir)
-	manager := session.NewManager(root)
+	manager := newSessionManager(t, root)
 	parent, err := manager.Create(ctx, session.CreateInput{Type: session.TypeChat, Agent: "claude", Name: "parent"})
 	if err != nil {
 		t.Fatalf("create parent: %v", err)
@@ -802,7 +820,7 @@ func TestClaudeSubagentRouterDoesNotCreateChildFromTaskIDOnly(t *testing.T) {
 	ctx := context.Background()
 	rootDir := t.TempDir()
 	root := rootfs.NewRootInfo("mindfs", "mindfs", rootDir)
-	manager := session.NewManager(root)
+	manager := newSessionManager(t, root)
 	parent, err := manager.Create(ctx, session.CreateInput{Type: session.TypeChat, Agent: "claude", Name: "parent"})
 	if err != nil {
 		t.Fatalf("create parent: %v", err)
@@ -865,7 +883,7 @@ func TestClaudeSubagentRouterRoutesTaskNotificationSummaryAndKeepsParentUpdate(t
 	ctx := context.Background()
 	rootDir := t.TempDir()
 	root := rootfs.NewRootInfo("mindfs", "mindfs", rootDir)
-	manager := session.NewManager(root)
+	manager := newSessionManager(t, root)
 	parent, err := manager.Create(ctx, session.CreateInput{Type: session.TypeChat, Agent: "claude", Name: "parent"})
 	if err != nil {
 		t.Fatalf("create parent: %v", err)
@@ -1140,7 +1158,7 @@ func TestSendCommandMessageUsesLongShellPerSession(t *testing.T) {
 		t.Fatalf("mkdir nested: %v", err)
 	}
 	root := rootfs.NewRootInfo("mindfs", "mindfs", rootDir)
-	manager := session.NewManager(root)
+	manager := newSessionManager(t, root)
 	registry := &commandTestRegistry{root: root, manager: manager}
 	service := Service{Registry: registry}
 
@@ -1201,7 +1219,7 @@ func sendCommandAndFinal(t *testing.T, service Service, rootID, sessionKey, comm
 func TestSearchCommandCandidatesMergesMindFSAndShellHistory(t *testing.T) {
 	rootDir := t.TempDir()
 	root := rootfs.NewRootInfo("mindfs", "mindfs", rootDir)
-	manager := session.NewManager(root)
+	manager := newSessionManager(t, root)
 	if err := UpsertCommandSuggestion(manager, CommandSuggestion{
 		Command:      "git status",
 		Cwd:          ".",
@@ -1234,7 +1252,7 @@ func TestSearchCommandCandidatesMergesMindFSAndShellHistory(t *testing.T) {
 func TestSearchCommandCandidatesCleansMindFSControlHistory(t *testing.T) {
 	rootDir := t.TempDir()
 	root := rootfs.NewRootInfo("mindfs", "mindfs", rootDir)
-	manager := session.NewManager(root)
+	manager := newSessionManager(t, root)
 	historyFile := filepath.Join(rootDir, "zsh_history")
 	history := strings.Join([]string{
 		": 1710000000:0;command printf '\\n%s\\n' '__MINDFS_CMD_START_abc__'",
@@ -1727,7 +1745,7 @@ func TestPromptStoreDeleteRemovesOnlyMatchingPrompt(t *testing.T) {
 func TestSwitchReadHintPathUsesRuntimeRoot(t *testing.T) {
 	rootDir := t.TempDir()
 	root := rootfs.NewRootInfo("mindfs", "mindfs", rootDir)
-	manager := session.NewManager(root)
+	manager := newSessionManager(t, root)
 	created, err := manager.Create(context.Background(), session.CreateInput{
 		Type: session.TypeChat,
 		Name: "Task",
@@ -2070,7 +2088,7 @@ func TestIsNonRecoverableAgentError(t *testing.T) {
 func TestGetSessionContextWindowFallsBackToPersistedValue(t *testing.T) {
 	rootDir := t.TempDir()
 	root := rootfs.NewRootInfo("mindfs", "mindfs", rootDir)
-	manager := session.NewManager(root)
+	manager := newSessionManager(t, root)
 	current, err := manager.Create(context.Background(), session.CreateInput{
 		Type:  session.TypeChat,
 		Agent: "codex",
@@ -2103,7 +2121,7 @@ func TestGetSessionContextWindowFallsBackToPersistedValue(t *testing.T) {
 func TestRecoverAgentTurnStopsOnNonRecoverableError(t *testing.T) {
 	rootDir := t.TempDir()
 	root := rootfs.NewRootInfo("mindfs", "mindfs", rootDir)
-	manager := session.NewManager(root)
+	manager := newSessionManager(t, root)
 	current, err := manager.Create(context.Background(), session.CreateInput{
 		Type:  session.TypeChat,
 		Agent: "codex",
@@ -2343,7 +2361,7 @@ func (s *fakeUsecaseAgentSession) emit(event agenttypes.Event) {
 func TestCancelSessionTurnCancelsTransientActiveTurn(t *testing.T) {
 	rootDir := t.TempDir()
 	root := rootfs.NewRootInfo("mindfs", "mindfs", rootDir)
-	manager := session.NewManager(root)
+	manager := newSessionManager(t, root)
 	service := Service{Registry: &commandTestRegistry{root: root, manager: manager}}
 	sessionKey := "transient-login-test"
 	turnCtx, cancel := context.WithCancel(context.Background())
@@ -2587,7 +2605,7 @@ func TestDeleteSessionCleansTaskGroupsBeforeDeletingSessions(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
 			root := rootfs.NewRootInfo("root", "root", t.TempDir())
-			manager := session.NewManager(root)
+			manager := newSessionManager(t, root)
 			parent, err := manager.Create(ctx, session.CreateInput{Type: session.TypeChat, Name: "parent"})
 			if err != nil {
 				t.Fatal(err)
@@ -2632,7 +2650,7 @@ func TestDeleteSessionCleansTaskGroupsBeforeDeletingSessions(t *testing.T) {
 
 func TestBuildPromptAddsMindFSContextOnlyToInitialMessage(t *testing.T) {
 	root := rootfs.NewRootInfo("root", "root", t.TempDir())
-	manager := session.NewManager(root)
+	manager := newSessionManager(t, root)
 	service := &Service{}
 	for _, taskID := range []string{"", "task-test"} {
 		for _, initial := range []bool{true, false} {

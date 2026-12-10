@@ -448,6 +448,7 @@ func (p *CommandCandidateProvider) Type() CandidateType {
 
 func (p *CommandCandidateProvider) Search(ctx context.Context, root rootfs.RootInfo, _ string, query string) ([]CandidateItem, error) {
 	manager := session.NewManager(root)
+	defer manager.CloseDB()
 	var shell ShellHistorySpec
 	if p.shellProvider != nil {
 		shell = p.shellProvider()

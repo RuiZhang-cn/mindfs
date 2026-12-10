@@ -65,7 +65,7 @@ func TestTitleMetadataDoesNotReadBrokenHistoryAndEnumeratesDuplicateBindings(t *
 	if err := os.Mkdir(unreadablePath, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	cold := NewManager(m.Root())
+	cold := newTestManager(t, m.Root())
 	defer cold.Shutdown()
 	metadata, err := cold.GetTitleMetadata(ctx, s.Key)
 	if err != nil || metadata.Name != s.Name || metadata.RelatedWorktree == nil || metadata.RelatedWorktree.Path != worktree {
@@ -115,7 +115,7 @@ func TestBindingTitleAcknowledgementPersistsAndResetsWithoutChangingCursor(t *te
 			if err := m.Shutdown(); err != nil {
 				t.Fatal(err)
 			}
-			cold := NewManager(m.Root())
+			cold := newTestManager(t, m.Root())
 			defer cold.Shutdown()
 			b, err := cold.GetAgentBinding(ctx, s.Key, "omp")
 			if err != nil || b.NativeCwd != cwd || b.NativeTitle == nil || *b.NativeTitle != s.Name || b.ExternalCursor() != cursor || b.AgentCtxSeq != 4 {
@@ -185,7 +185,7 @@ func TestDelayedAutomaticRenameCannotOverwriteManualRenameEvenSameName(t *testin
 			if err := m.Shutdown(); err != nil {
 				t.Fatal(err)
 			}
-			cold := NewManager(m.Root())
+			cold := newTestManager(t, m.Root())
 			defer cold.Shutdown()
 			persisted, err := cold.GetTitleMetadata(ctx, s.Key)
 			if err != nil || persisted.Name != manual || persisted.NameRevision != metadata.NameRevision+1 {
@@ -372,7 +372,7 @@ func TestTitleColumnsMigrateExistingSQLite(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	m := NewManager(root)
+	m := newTestManager(t, root)
 	defer m.Shutdown()
 	s, err := m.Create(context.Background(), CreateInput{Type: TypeChat, Name: "Migrated"})
 	if err != nil {
@@ -437,7 +437,7 @@ func TestBindingPersistenceUsesLatestNameInsteadOfStaleSession(t *testing.T) {
 	if err := m.Shutdown(); err != nil {
 		t.Fatal(err)
 	}
-	cold := NewManager(m.Root())
+	cold := newTestManager(t, m.Root())
 	defer cold.Shutdown()
 	persisted, err := cold.GetTitleMetadata(ctx, s.Key)
 	if err != nil || persisted.Name != observed.Name || persisted.NameRevision != wantRevision || len(persisted.Bindings) != 1 || persisted.Bindings[0].NativeTitle == nil || *persisted.Bindings[0].NativeTitle != observed.Name {
@@ -461,7 +461,7 @@ func TestEditedHistoryReturnsCommittedSessionAfterTitleNotification(t *testing.T
 	if err := m.Shutdown(); err != nil {
 		t.Fatal(err)
 	}
-	cold := NewManager(m.Root())
+	cold := newTestManager(t, m.Root())
 	defer cold.Shutdown()
 	persisted, err := cold.Get(ctx, s.Key, 0)
 	if err != nil || len(persisted.Exchanges) != 0 || persisted.HistoryRevision != 1 {
@@ -570,7 +570,7 @@ func TestHistoryInvalidationClearsNativeCwdEvenWhenNativeIDIsReused(t *testing.T
 
 func TestAttachParentIfTopLevelPreservesUpdatedAtAndRejectsCycles(t *testing.T) {
 	ctx := context.Background()
-	m := NewManager(rootfs.NewRootInfo("attach", "attach", t.TempDir()))
+	m := newTestManager(t, rootfs.NewRootInfo("attach", "attach", t.TempDir()))
 	t.Cleanup(func() { _ = m.Shutdown() })
 	parent, err := m.Create(ctx, CreateInput{Type: TypeChat, Name: "Parent"})
 	if err != nil {
@@ -614,7 +614,7 @@ func TestAttachParentIfTopLevelPreservesUpdatedAtAndRejectsCycles(t *testing.T) 
 
 func TestBackfillLegacyNameIfUnrevisedHonorsRevisionAndSyncs(t *testing.T) {
 	ctx := context.Background()
-	m := NewManager(rootfs.NewRootInfo("backfill-name", "backfill-name", t.TempDir()))
+	m := newTestManager(t, rootfs.NewRootInfo("backfill-name", "backfill-name", t.TempDir()))
 	t.Cleanup(func() { _ = m.Shutdown() })
 
 	unrevised, err := m.Create(ctx, CreateInput{Type: TypeChat, Agent: "omp", Name: "Template / #1"})

@@ -11,7 +11,7 @@ import (
 
 func TestManagerListSessionBindingsSkipsMissingDBAndReturnsJoinedRows(t *testing.T) {
 	emptyDir := t.TempDir()
-	emptyMgr := NewManager(rootfs.NewRootInfo("empty", "empty", emptyDir))
+	emptyMgr := newTestManager(t, rootfs.NewRootInfo("empty", "empty", emptyDir))
 	items, err := emptyMgr.ListSessionBindings(context.Background())
 	if err != nil {
 		t.Fatalf("empty ListSessionBindings: %v", err)
@@ -24,8 +24,7 @@ func TestManagerListSessionBindingsSkipsMissingDBAndReturnsJoinedRows(t *testing
 	}
 
 	rootDir := t.TempDir()
-	mgr := NewManager(rootfs.NewRootInfo("proj", "proj", rootDir))
-	t.Cleanup(func() { _ = mgr.Shutdown() })
+	mgr := newTestManager(t, rootfs.NewRootInfo("proj", "proj", rootDir))
 
 	s1, err := mgr.Create(context.Background(), CreateInput{Type: TypeChat, Agent: "omp", Name: "Session One", TaskID: "task_1"})
 	if err != nil {

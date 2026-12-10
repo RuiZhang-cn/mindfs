@@ -12,7 +12,7 @@ import (
 
 func TestLoadExchangesMergesDuplicateSeq(t *testing.T) {
 	root := rootfs.NewRootInfo("test", "test", t.TempDir())
-	manager := NewManager(root)
+	manager := newTestManager(t, root)
 	older := time.Date(2026, 9, 27, 1, 0, 0, 0, time.UTC)
 	newer := older.Add(time.Minute)
 	entries := []Exchange{
@@ -77,7 +77,7 @@ func TestLoadExchangesMergesDuplicateSeq(t *testing.T) {
 
 func TestLoadExchangesDuplicateSeqKeepsLegacySequenceAssignment(t *testing.T) {
 	root := rootfs.NewRootInfo("test", "test", t.TempDir())
-	manager := NewManager(root)
+	manager := newTestManager(t, root)
 	path, err := manager.exchangePath("legacy")
 	if err != nil {
 		t.Fatal(err)

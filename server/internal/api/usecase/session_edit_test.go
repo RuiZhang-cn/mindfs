@@ -49,7 +49,7 @@ func (r *editTestRegistry) GetAgentPool() *agent.Pool { return r.pool }
 func TestEditForkFailureKeepsOriginalHistory(t *testing.T) {
 	ctx := context.Background()
 	root := rootfs.NewRootInfo("edit", "edit", t.TempDir())
-	m := session.NewManager(root)
+	m := newSessionManager(t, root)
 	s, err := m.Create(ctx, session.CreateInput{Type: session.TypeChat, Agent: "codex"})
 	if err != nil {
 		t.Fatal(err)

@@ -68,7 +68,7 @@ func TestEditForksACPSessionWithoutEditedTurn(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			root := rootfs.NewRootInfo("edit", "edit", t.TempDir())
-			m := session.NewManager(root)
+			m := newSessionManager(t, root)
 			s, err := m.Create(ctx, session.CreateInput{Type: session.TypeChat, Agent: "omp"})
 			if err != nil {
 				t.Fatal(err)

@@ -27,6 +27,7 @@ func TestHTTPSessionMessageValidationAndQueue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = manager.Shutdown() })
 	chat, err := manager.Create(context.Background(), session.CreateInput{Type: session.TypeChat, Agent: "codex", Model: "test-model", PlanMode: true})
 	if err != nil {
 		t.Fatal(err)

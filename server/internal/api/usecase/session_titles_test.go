@@ -235,7 +235,7 @@ type titleTestHarness struct {
 func newTitleTestHarness(t *testing.T, native map[string]titleFixtureSession) *titleTestHarness {
 	t.Helper()
 	root := rootfs.NewRootInfo("titles", "titles", t.TempDir())
-	manager := session.NewManager(root)
+	manager := newSessionManager(t, root)
 	path := filepath.Join(t.TempDir(), "native-metadata.json")
 	for id, item := range native {
 		if item.Cwd == "" {
@@ -523,7 +523,7 @@ func TestSuggestSessionNameDelayedGenerationPreservesManualRename(t *testing.T) 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	root := rootfs.NewRootInfo("delayed-title", "delayed-title", t.TempDir())
-	manager := session.NewManager(root)
+	manager := newSessionManager(t, root)
 	t.Cleanup(func() {
 		if err := manager.Shutdown(); err != nil {
 			t.Errorf("close naming manager: %v", err)
@@ -576,7 +576,7 @@ func TestSuggestSessionNameDelayedGenerationPreservesManualRename(t *testing.T) 
 	case <-ctx.Done():
 		t.Fatal("naming completion did not finish")
 	}
-	reader := session.NewManager(root)
+	reader := newSessionManager(t, root)
 	defer func() {
 		if err := reader.Shutdown(); err != nil {
 			t.Errorf("close naming reader: %v", err)
@@ -646,7 +646,7 @@ func TestSuggestSessionNameMatchesExpectedName(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	root := rootfs.NewRootInfo("expected-title", "expected-title", t.TempDir())
-	manager := session.NewManager(root)
+	manager := newSessionManager(t, root)
 	t.Cleanup(func() {
 		if err := manager.Shutdown(); err != nil {
 			t.Errorf("close naming manager: %v", err)

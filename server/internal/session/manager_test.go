@@ -13,10 +13,20 @@ import (
 	rootfs "mindfs/server/internal/fs"
 )
 
+// newTestManager returns a Manager bound to root and releases its SQLite handle
+// before the test's TempDir is removed. Windows cannot delete an open DB file,
+// so every test-owned Manager must be closed.
+func newTestManager(t *testing.T, root rootfs.RootInfo, opts ...Option) *Manager {
+	t.Helper()
+	m := NewManager(root, opts...)
+	t.Cleanup(func() { _ = m.CloseDB() })
+	return m
+}
+
 func TestManagerUsesSessionDBLink(t *testing.T) {
 	rootDir := t.TempDir()
 	root := rootfs.NewRootInfo("mindfs", "mindfs", rootDir)
-	manager := NewManager(root)
+	manager := newTestManager(t, root)
 
 	linkedDB := filepath.Join(t.TempDir(), "session-list.db")
 	linkFile := filepath.Join(root.MetaDir(), "sessions", "session-list.db.link")
@@ -37,7 +47,7 @@ func TestManagerUsesSessionDBLink(t *testing.T) {
 
 func TestManagerExternalCursorSurvivesAgentStateUpdate(t *testing.T) {
 	root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
-	manager := NewManager(root)
+	manager := newTestManager(t, root)
 	created, err := manager.Create(context.Background(), CreateInput{Type: TypeChat, Agent: "codex", Name: "Cursor"})
 	if err != nil {
 		t.Fatal(err)
@@ -64,7 +74,7 @@ func TestManagerExternalCursorSurvivesAgentStateUpdate(t *testing.T) {
 func TestManagerRecordRelatedWorktreeDoesNotOverwriteExisting(t *testing.T) {
 	rootDir := t.TempDir()
 	root := rootfs.NewRootInfo("mindfs", "mindfs", rootDir)
-	manager := NewManager(root)
+	manager := newTestManager(t, root)
 
 	created, err := manager.Create(context.Background(), CreateInput{Type: TypeChat, Name: "Worktree"})
 	if err != nil {
@@ -101,7 +111,7 @@ func TestManagerRecordRelatedWorktreeDoesNotOverwriteExisting(t *testing.T) {
 func TestManagerRelatedFilesAreScopedByRepoHeadAndPath(t *testing.T) {
 	rootDir := t.TempDir()
 	root := rootfs.NewRootInfo("mindfs", "mindfs", rootDir)
-	manager := NewManager(root)
+	manager := newTestManager(t, root)
 
 	created, err := manager.Create(context.Background(), CreateInput{Type: TypeChat, Name: "Related repos"})
 	if err != nil {
@@ -144,7 +154,7 @@ func TestManagerRelatedFilesAreScopedByRepoHeadAndPath(t *testing.T) {
 func TestManagerRecordsSubSessionRelatedFileOnParent(t *testing.T) {
 	rootDir := t.TempDir()
 	root := rootfs.NewRootInfo("mindfs", "mindfs", rootDir)
-	manager := NewManager(root)
+	manager := newTestManager(t, root)
 
 	parent, err := manager.Create(context.Background(), CreateInput{Type: TypeChat, Name: "Parent"})
 	if err != nil {
@@ -188,7 +198,7 @@ func TestManagerRecordsSubSessionRelatedFileOnParent(t *testing.T) {
 func TestManagerFallsBackToUserDataSessionDBOnSQLitePanic(t *testing.T) {
 	rootDir := t.TempDir()
 	root := rootfs.NewRootInfo("panic-root", "panic-root", rootDir)
-	manager := NewManager(root)
+	manager := newTestManager(t, root)
 
 	originalOpen := openSQLiteDB
 	originalConfigDir := mindFSConfigDir
@@ -232,7 +242,7 @@ func TestManagerFallsBackToUserDataSessionDBOnSQLitePanic(t *testing.T) {
 
 func TestManagerPersistsParentSessionMetadata(t *testing.T) {
 	root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
-	manager := NewManager(root)
+	manager := newTestManager(t, root)
 
 	created, err := manager.Create(context.Background(), CreateInput{
 		Type:             TypeChat,
@@ -261,7 +271,7 @@ func TestManagerPersistsParentSessionMetadata(t *testing.T) {
 func TestManagerPersistsPinnedAtWithoutChangingUpdatedAt(t *testing.T) {
 	root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
 	now := time.Date(2026, 7, 30, 10, 0, 0, 0, time.UTC)
-	manager := NewManager(root, WithClock(func() time.Time { return now }))
+	manager := newTestManager(t, root, WithClock(func() time.Time { return now }))
 
 	created, err := manager.Create(context.Background(), CreateInput{Type: TypeChat, Name: "Pinned"})
 	if err != nil {
@@ -307,7 +317,7 @@ func TestManagerPersistsPinnedAtWithoutChangingUpdatedAt(t *testing.T) {
 
 func TestManagerPersistsExchangeModelDisplayName(t *testing.T) {
 	root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
-	manager := NewManager(root)
+	manager := newTestManager(t, root)
 
 	created, err := manager.Create(context.Background(), CreateInput{
 		Type:  TypeChat,
@@ -340,7 +350,7 @@ func TestManagerPersistsExchangeModelDisplayName(t *testing.T) {
 
 func TestManagerPersistsExchangeTokenUsage(t *testing.T) {
 	root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
-	manager := NewManager(root)
+	manager := newTestManager(t, root)
 	created, err := manager.Create(context.Background(), CreateInput{
 		Type: TypeChat, Agent: "codex", Model: "gpt-test", Name: "Chat",
 	})
@@ -371,7 +381,7 @@ func TestManagerPersistsExchangeTokenUsage(t *testing.T) {
 
 func TestManagerPersistsLastContextWindow(t *testing.T) {
 	root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
-	manager := NewManager(root)
+	manager := newTestManager(t, root)
 
 	created, err := manager.Create(context.Background(), CreateInput{
 		Type:  TypeChat,
@@ -403,7 +413,7 @@ func TestManagerPersistsLastContextWindow(t *testing.T) {
 
 func TestManagerStoresFullToolCallAndReturnsCompactedAux(t *testing.T) {
 	root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
-	manager := NewManager(root)
+	manager := newTestManager(t, root)
 
 	created, err := manager.Create(context.Background(), CreateInput{
 		Type: TypeChat,
@@ -461,7 +471,7 @@ func TestManagerStoresFullToolCallAndReturnsCompactedAux(t *testing.T) {
 
 func TestManagerStoresPlanAndCompactAux(t *testing.T) {
 	root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
-	manager := NewManager(root)
+	manager := newTestManager(t, root)
 
 	created, err := manager.Create(context.Background(), CreateInput{
 		Type: TypeChat,
@@ -509,7 +519,7 @@ func TestManagerStoresPlanAndCompactAux(t *testing.T) {
 
 func TestManagerStoresTodoAux(t *testing.T) {
 	root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
-	manager := NewManager(root)
+	manager := newTestManager(t, root)
 
 	created, err := manager.Create(context.Background(), CreateInput{
 		Type: TypeChat,
@@ -543,7 +553,7 @@ func TestManagerStoresTodoAux(t *testing.T) {
 
 func TestManagerGetFullToolCallReadsPendingAuxBeforeDisk(t *testing.T) {
 	root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
-	manager := NewManager(root)
+	manager := newTestManager(t, root)
 
 	created, err := manager.Create(context.Background(), CreateInput{
 		Type: TypeChat,
@@ -602,7 +612,7 @@ func TestManagerGetFullToolCallReadsPendingAuxBeforeDisk(t *testing.T) {
 
 func TestManagerMarkPendingAskUserAnsweredMergesAnswers(t *testing.T) {
 	root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
-	manager := NewManager(root)
+	manager := newTestManager(t, root)
 
 	created, err := manager.Create(context.Background(), CreateInput{
 		Type: TypeChat,
@@ -659,7 +669,7 @@ func TestManagerMarkPendingAskUserAnsweredMergesAnswers(t *testing.T) {
 
 func TestManagerMarkPendingAskUserAnsweredPersistsToolCallUpdate(t *testing.T) {
 	root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
-	manager := NewManager(root)
+	manager := newTestManager(t, root)
 	created, err := manager.Create(context.Background(), CreateInput{Type: TypeChat, Name: "Chat"})
 	if err != nil {
 		t.Fatalf("create session: %v", err)

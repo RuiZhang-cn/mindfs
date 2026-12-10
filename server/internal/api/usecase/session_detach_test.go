@@ -11,7 +11,7 @@ import (
 func TestDetachSessionPreservesHistoryAndDescendants(t *testing.T) {
 	ctx := context.Background()
 	root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
-	m := session.NewManager(root)
+	m := newSessionManager(t, root)
 	create := func(in session.CreateInput) *session.Session {
 		t.Helper()
 		in.Type = session.TypeChat
@@ -48,7 +48,7 @@ func TestDetachSessionPreservesHistoryAndDescendants(t *testing.T) {
 	if _, err := m.Rename(ctx, child.Key, "independent"); err != nil {
 		t.Fatal(err)
 	}
-	loaded := session.NewManager(root)
+	loaded := newSessionManager(t, root)
 	kept, err := loaded.Get(ctx, child.Key, 0)
 	if err != nil || kept.ParentSessionKey != "" || kept.ParentToolCallID != "" || len(kept.Exchanges) != 1 || kept.Exchanges[0].Content != "retained message" {
 		t.Fatalf("detach not persisted: %+v %v", kept, err)

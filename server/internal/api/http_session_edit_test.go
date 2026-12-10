@@ -142,6 +142,7 @@ func TestEditMessageWhileACPReplyIsRunning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = m.Shutdown() })
 	s, err := m.Create(context.Background(), session.CreateInput{Type: session.TypeChat, Agent: "edit-test"})
 	if err != nil {
 		t.Fatal(err)
