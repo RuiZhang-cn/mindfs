@@ -30,6 +30,13 @@ type StreamHub struct {
 	completed       map[string]*CompletedSessionState
 	edits           map[string]bool
 	jobs            map[string]int
+	attention       map[string]*sessionAttention
+}
+
+// sessionAttention is the hub-side record for a session's attention state.
+type sessionAttention struct {
+	RootID  string
+	Tracker session.AttentionTracker
 }
 
 type PendingUserMessage struct {
@@ -114,6 +121,7 @@ func NewStreamHub(e2eeManager *e2ee.Manager) *StreamHub {
 		pendingSessions: make(map[string]*SessionPendingState),
 		replayStates:    make(map[string]*ClientReplayState),
 		completed:       make(map[string]*CompletedSessionState),
+		attention:       make(map[string]*sessionAttention),
 	}
 }
 
@@ -706,7 +714,6 @@ func (h *StreamHub) SetPendingReply(rootID, sessionKey, sessionTitle string) {
 		return
 	}
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	state := h.ensurePendingSessionLocked(sessionKey)
 	delete(h.completed, sessionKey)
 	state.RootID = rootID
@@ -715,6 +722,8 @@ func (h *StreamHub) SetPendingReply(rootID, sessionKey, sessionTitle string) {
 	if state.UpdatedAt.IsZero() {
 		state.UpdatedAt = time.Now().UTC()
 	}
+	h.mu.Unlock()
+	h.BeginSessionAttentionTurn(rootID, sessionKey)
 }
 
 func (h *StreamHub) GetPendingUserExchange(sessionKey string) *session.Exchange {
@@ -960,6 +969,7 @@ func (h *StreamHub) BroadcastSessionStream(rootID, sessionKey string, event *Str
 		resp := buildSessionStreamResponse(rootID, sessionKey, &stored)
 		h.SendToClient(clientID, resp)
 	}
+	h.ObserveSessionAttentionEvent(rootID, sessionKey, &stored)
 }
 
 func (h *StreamHub) BroadcastSessionDone(rootID, sessionKey, requestID string) {
@@ -969,9 +979,263 @@ func (h *StreamHub) BroadcastSessionDone(rootID, sessionKey, requestID string) {
 		Completed: time.Now().UTC(),
 	}
 	h.mu.Unlock()
+	// Settle attention before session.done so clients that react to done
+	// (for example by acking the open session) never race a stale state.
+	h.FinishSessionAttentionTurn(rootID, sessionKey)
 	resp := buildSessionDoneResponse(rootID, sessionKey, requestID, false)
 	for _, clientID := range h.GetSessionClientIDs(sessionKey, false) {
 		h.SendToClient(clientID, resp)
+	}
+}
+
+// ---- attention state -------------------------------------------------------
+
+func buildSessionAttentionResponse(rootID, sessionKey string, state session.AttentionState, pending bool) WSResponse {
+	return WSResponse{
+		Type: "session.attention",
+		Payload: map[string]any{
+			"root_id":         rootID,
+			"session_key":     sessionKey,
+			"attention_state": string(state),
+			"pending":         pending,
+		},
+	}
+}
+
+func (h *StreamHub) attentionLocked(rootID, sessionKey string, create bool) *sessionAttention {
+	if h.attention == nil {
+		if !create {
+			return nil
+		}
+		h.attention = make(map[string]*sessionAttention)
+	}
+	record := h.attention[sessionKey]
+	if record == nil && create {
+		record = &sessionAttention{}
+		h.attention[sessionKey] = record
+	}
+	if record != nil && !blank(rootID) {
+		record.RootID = rootID
+	}
+	return record
+}
+
+func (h *StreamHub) sessionActiveLocked(sessionKey string) bool {
+	state := h.pendingSessions[sessionKey]
+	return state != nil && state.Active
+}
+
+// transitionAttention applies fn to the session tracker under the hub lock and
+// broadcasts a session.attention event to every client when the visible state
+// changed. It returns the resulting visible state.
+func (h *StreamHub) transitionAttention(rootID, sessionKey string, fn func(t *session.AttentionTracker, active bool)) session.AttentionState {
+	if h == nil || blank(sessionKey) {
+		return session.AttentionIdle
+	}
+	h.mu.Lock()
+	record := h.attentionLocked(rootID, sessionKey, true)
+	active := h.sessionActiveLocked(sessionKey)
+	// Compare stored states (not active-derived ones) so an explicit
+	// idle -> running transition at turn start is still broadcast.
+	before := record.Tracker.Current(false)
+	fn(&record.Tracker, active)
+	stored := record.Tracker.Current(false)
+	after := record.Tracker.Current(active)
+	resolvedRoot := record.RootID
+	if record.Tracker.Disposable() {
+		delete(h.attention, sessionKey)
+	}
+	h.mu.Unlock()
+	if before != stored && !blank(resolvedRoot) {
+		h.BroadcastAll(buildSessionAttentionResponse(resolvedRoot, sessionKey, after, active))
+	}
+	return after
+}
+
+// SessionPending reports whether the session currently has an active turn.
+func (h *StreamHub) SessionPending(sessionKey string) bool {
+	if h == nil || blank(sessionKey) {
+		return false
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.sessionActiveLocked(sessionKey)
+}
+
+// ClearSessionAttention removes any tracked attention state for a deleted session.
+func (h *StreamHub) ClearSessionAttention(sessionKey string) {
+	if h == nil || blank(sessionKey) {
+		return
+	}
+	h.mu.Lock()
+	delete(h.attention, sessionKey)
+	h.mu.Unlock()
+}
+
+// SessionAttentionState returns the visible attention state of a session.
+func (h *StreamHub) SessionAttentionState(sessionKey string) session.AttentionState {
+	if h == nil || blank(sessionKey) {
+		return session.AttentionIdle
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	active := h.sessionActiveLocked(sessionKey)
+	record := h.attention[sessionKey]
+	if record == nil {
+		if active {
+			return session.AttentionRunning
+		}
+		return session.AttentionIdle
+	}
+	return record.Tracker.Current(active)
+}
+
+// ListSessionAttention returns every session whose state is not idle.
+func (h *StreamHub) ListSessionAttention() map[string]session.AttentionState {
+	out := map[string]session.AttentionState{}
+	if h == nil {
+		return out
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	for key, state := range h.pendingSessions {
+		if state != nil && state.Active {
+			out[key] = session.AttentionRunning
+		}
+	}
+	for key, record := range h.attention {
+		if record == nil {
+			continue
+		}
+		if current := record.Tracker.Current(h.sessionActiveLocked(key)); current != session.AttentionIdle {
+			out[key] = current
+		} else {
+			delete(out, key)
+		}
+	}
+	return out
+}
+
+// BeginSessionAttentionTurn marks a new turn as running and clears per-turn flags.
+func (h *StreamHub) BeginSessionAttentionTurn(rootID, sessionKey string) session.AttentionState {
+	return h.transitionAttention(rootID, sessionKey, func(t *session.AttentionTracker, _ bool) {
+		t.BeginTurn()
+	})
+}
+
+// MarkSessionCanceledByUser records that the user explicitly stopped the turn.
+func (h *StreamHub) MarkSessionCanceledByUser(rootID, sessionKey string) {
+	h.transitionAttention(rootID, sessionKey, func(t *session.AttentionTracker, _ bool) {
+		t.MarkCanceledByUser()
+	})
+}
+
+// ResolveSessionAttentionInput is called once the user approved/answered a
+// blocked tool call. An empty callID resolves every blocked call.
+func (h *StreamHub) ResolveSessionAttentionInput(rootID, sessionKey, callID string) session.AttentionState {
+	return h.transitionAttention(rootID, sessionKey, func(t *session.AttentionTracker, active bool) {
+		t.ResolveInput(callID, active)
+	})
+}
+
+// FinishSessionAttentionTurn settles the attention state when a turn ends.
+func (h *StreamHub) FinishSessionAttentionTurn(rootID, sessionKey string) session.AttentionState {
+	return h.transitionAttention(rootID, sessionKey, func(t *session.AttentionTracker, _ bool) {
+		t.FinishTurn()
+	})
+}
+
+// AckSessionAttention clears done_unread / error_unread back to idle.
+func (h *StreamHub) AckSessionAttention(rootID, sessionKey string) session.AttentionState {
+	return h.transitionAttention(rootID, sessionKey, func(t *session.AttentionTracker, _ bool) {
+		t.Ack()
+	})
+}
+
+// ObserveSessionAttentionEvent derives attention transitions from stream events:
+// errors flag the turn, and permission/ask-user tool calls block on the user.
+func (h *StreamHub) ObserveSessionAttentionEvent(rootID, sessionKey string, event *StreamEvent) {
+	if event == nil || blank(sessionKey) {
+		return
+	}
+	switch event.Type {
+	case "error":
+		h.transitionAttention(rootID, sessionKey, func(t *session.AttentionTracker, _ bool) {
+			t.ObserveError()
+		})
+	case string(agenttypes.EventTypeToolCall), string(agenttypes.EventTypeToolUpdate), "tool_call_update":
+		toolCall, ok := extractToolCallFromEvent(event.Data)
+		if !ok {
+			return
+		}
+		if isAwaitingUserToolCall(toolCall) {
+			if session.IsAwaitingUserToolStatus(toolCall.Status) {
+				h.transitionAttention(rootID, sessionKey, func(t *session.AttentionTracker, _ bool) {
+					t.AwaitInput(toolCall.CallID)
+				})
+				return
+			}
+			h.transitionAttention(rootID, sessionKey, func(t *session.AttentionTracker, active bool) {
+				t.ResolveInput(toolCall.CallID, active)
+			})
+			return
+		}
+		if callID := strings.TrimSpace(toolCall.CallID); callID != "" {
+			h.transitionAttention(rootID, sessionKey, func(t *session.AttentionTracker, active bool) {
+				if t.IsWaiting(callID) {
+					t.ResolveInput(callID, active)
+				}
+			})
+		}
+	}
+}
+
+func extractToolCallFromEvent(data any) (agenttypes.ToolCall, bool) {
+	switch tc := data.(type) {
+	case agenttypes.ToolCall:
+		return tc, true
+	case *agenttypes.ToolCall:
+		if tc == nil {
+			return agenttypes.ToolCall{}, false
+		}
+		return *tc, true
+	default:
+		return agenttypes.ToolCall{}, false
+	}
+}
+
+// isAwaitingUserToolCall reports whether a tool call blocks on the user: an
+// ask-user question, or a tool call flagged as awaiting permission approval.
+func isAwaitingUserToolCall(toolCall agenttypes.ToolCall) bool {
+	if toolCall.Kind == agenttypes.ToolKindAskUser {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(toolCall.Status)) {
+	case "waiting_input", "awaiting_approval", "awaiting_input", "permission_required":
+		return true
+	}
+	for _, label := range []string{toolCall.Title, toolCall.RawType} {
+		switch strings.ToLower(strings.TrimSpace(label)) {
+		case "ask_user", "ask-user", "ask_question", "askuserquestion", "permission_request", "request_permission":
+			return true
+		}
+	}
+	for _, key := range []string{"permission_request", "permissionRequest", "awaiting_approval", "awaitingApproval", "awaiting_user_input", "awaitingUserInput"} {
+		if value, ok := toolCall.Meta[key].(bool); ok && value {
+			return true
+		}
+	}
+	return false
+}
+
+// MarkSessionCanceledByUser lets the usecase layer flag explicit user stops
+// without depending on the api package.
+func (s *AppContext) MarkSessionCanceledByUser(rootID, sessionKey string) {
+	if s == nil {
+		return
+	}
+	if hub := s.GetSessionStreamHub(); hub != nil {
+		hub.MarkSessionCanceledByUser(rootID, sessionKey)
 	}
 }
 
@@ -1011,6 +1275,7 @@ func (h *StreamHub) BroadcastSessionUserMessageAt(
 	baseExchangeSeq ...int,
 ) {
 	pendingUser := h.SetPendingUserAt(rootID, sessionKey, sessionName, agentName, model, mode, effort, fastService, planMode, content, timestamp, baseExchangeSeq...)
+	h.BeginSessionAttentionTurn(rootID, sessionKey)
 	resp := buildSessionUserMessageResponse(rootID, sessionKey, sessionType, sessionName, agentName, model, mode, effort, fastService, planMode, content, pendingUser.Timestamp, queued)
 	for _, clientID := range h.GetSessionClientIDs(sessionKey, false) {
 		if clientID == excludeClientID {

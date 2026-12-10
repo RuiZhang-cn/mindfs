@@ -50,6 +50,7 @@ type HTTPHandler struct {
 	pairingLimiter  pairingLimiter
 	UITitle         string
 	ClipboardReader func(context.Context) ([]clipboard.File, error)
+	OMPConfigPath   string
 }
 
 type protectedResponseWriter struct {
@@ -351,6 +352,8 @@ func (h *HTTPHandler) Routes() http.Handler {
 	r.Get("/api/git/commit/files", h.protectedEndpoint(h.handleGitCommitFiles))
 	r.Get("/api/git/commit/diff", h.protectedEndpoint(h.handleGitCommitDiff))
 	r.Get("/api/git/related-file/diff", h.protectedEndpoint(h.handleGitRelatedFileDiff))
+	r.Get("/api/git/svn-backups", h.protectedEndpoint(h.handleGitSvnBackupList))
+	r.Post("/api/git/svn-backup", h.protectedEndpoint(h.handleGitSvnBackup))
 	r.Get("/api/git/branches", h.protectedEndpoint(h.handleGitBranches))
 	r.Get("/api/git/worktrees", h.protectedEndpoint(h.handleGitWorktreeList))
 	r.Post("/api/git/checkout", h.protectedEndpoint(h.handleGitCheckout))
@@ -374,6 +377,8 @@ func (h *HTTPHandler) Routes() http.Handler {
 	r.Put("/api/preferences/model-pins", h.protectedEndpoint(h.handleModelPinsPut))
 	r.Get("/api/llm-usage/overview", h.protectedEndpoint(h.handleLLMUsageOverview))
 	r.Get("/api/llm-usage/compaction", h.protectedEndpoint(h.handleLLMUsageCompaction))
+	r.Post("/api/llm-usage/compaction/apply", h.handleLLMUsageCompactionApply)
+	r.Get("/api/llm-usage/model-health", h.protectedEndpoint(h.handleLLMUsageModelHealth))
 	r.Get("/api/llm-usage/sessions", h.protectedEndpoint(h.handleLLMUsageSessions))
 	r.Get("/api/llm-usage/agy-quota", h.protectedEndpoint(h.handleLLMUsageAgyQuota))
 	r.Post("/api/llm-usage/agy-quota/refresh", h.protectedEndpoint(h.handleLLMUsageAgyQuotaRefresh))
@@ -390,6 +395,7 @@ func (h *HTTPHandler) Routes() http.Handler {
 	r.Put("/api/preferences/idle-session-resource-release", h.protectedEndpoint(h.handleIdleSessionResourceReleasePreferencePut))
 	r.Get("/api/agents/memory", h.protectedEndpoint(h.handleAgentMemoryGet))
 	r.Post("/api/agents/release-idle", h.protectedEndpoint(h.handleAgentIdleRelease))
+	r.Post("/api/agents/smoke", h.protectedEndpoint(h.handleAgentSmoke))
 	r.Get("/api/preferences/new-project-meta-location", h.protectedEndpoint(h.handleNewProjectMetaLocationPreferenceGet))
 	r.Put("/api/preferences/new-project-meta-location", h.protectedEndpoint(h.handleNewProjectMetaLocationPreferencePut))
 	r.Get("/api/preferences/relay-connection", h.protectedEndpoint(h.handleRelayConnectionPreference))
@@ -409,6 +415,7 @@ func (h *HTTPHandler) Routes() http.Handler {
 	r.Post("/api/sessions/{key}/messages", h.protectedEndpoint(h.handleSessionUserMessage))
 	r.Post("/api/sessions/steer/claim", h.protectedEndpoint(h.handleSessionSteerClaim))
 	r.Get("/api/sessions/{key}/related-files", h.protectedEndpoint(h.handleSessionRelatedFilesGet))
+	r.Post("/api/sessions/{key}/ack", h.protectedEndpoint(h.handleSessionAck))
 	r.Post("/api/sessions/{key}/pin", h.protectedEndpoint(h.handleSessionPin))
 	r.Post("/api/sessions/{key}/rename", h.protectedEndpoint(h.handleSessionRename))
 	r.Post("/api/sessions/titles/sync", h.protectedEndpoint(h.handleSessionTitlesSync))
@@ -656,13 +663,15 @@ func (h *HTTPHandler) handleReplyingSessions(w http.ResponseWriter, r *http.Requ
 			}
 		}
 		payload = append(payload, map[string]any{
-			"rootId":       item.RootID,
-			"rootTitle":    rootTitle,
-			"sessionKey":   item.SessionKey,
-			"sessionTitle": sessionTitle,
-			"status":       item.Status,
-			"summary":      item.Summary,
-			"updatedAt":    item.UpdatedAt,
+			"rootId":          item.RootID,
+			"rootTitle":       rootTitle,
+			"sessionKey":      item.SessionKey,
+			"sessionTitle":    sessionTitle,
+			"status":          item.Status,
+			"summary":         item.Summary,
+			"updatedAt":       item.UpdatedAt,
+			"pending":         true,
+			"attention_state": string(h.sessionAttentionState(item.SessionKey)),
 		})
 	}
 	respondJSON(w, http.StatusOK, map[string]any{"sessions": payload})
@@ -936,6 +945,12 @@ func (h *HTTPHandler) handleSessionGet(w http.ResponseWriter, r *http.Request) {
 		Key:    key,
 		Seq:    afterSeq,
 	})
+	// Opening a session with ack=1 marks its finished turn as read.
+	if truthyQuery(r, "ack") {
+		if hub := h.sessionStreamHub(); hub != nil {
+			hub.AckSessionAttention(rootID, key)
+		}
+	}
 	respondJSON(w, http.StatusOK, h.sessionResponse(out, pendingUser, contextWindow, exchangeAux))
 }
 
@@ -1247,6 +1262,9 @@ func (h *HTTPHandler) handleSessionDelete(w http.ResponseWriter, r *http.Request
 		respondError(w, http.StatusNotFound, err)
 		return
 	}
+	if hub := h.sessionStreamHub(); hub != nil {
+		hub.ClearSessionAttention(key)
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -1296,6 +1314,8 @@ func (h *HTTPHandler) sessionResponse(
 		"created_at":          s.CreatedAt,
 		"updated_at":          s.UpdatedAt,
 		"closed_at":           s.ClosedAt,
+		"pending":             h.sessionIsPending(s.Key),
+		"attention_state":     string(h.sessionAttentionState(s.Key)),
 	}
 }
 
@@ -1323,7 +1343,61 @@ func (h *HTTPHandler) sessionListResponse(s *session.Session) map[string]any {
 		"created_at":          s.CreatedAt,
 		"updated_at":          s.UpdatedAt,
 		"closed_at":           s.ClosedAt,
+		"pending":             h.sessionIsPending(s.Key),
+		"attention_state":     string(h.sessionAttentionState(s.Key)),
 	}
+}
+
+func (h *HTTPHandler) sessionStreamHub() *StreamHub {
+	if h == nil || h.AppContext == nil {
+		return nil
+	}
+	return h.AppContext.GetSessionStreamHub()
+}
+
+func (h *HTTPHandler) sessionIsPending(key string) bool {
+	hub := h.sessionStreamHub()
+	if hub == nil {
+		return false
+	}
+	return hub.SessionPending(key)
+}
+
+func (h *HTTPHandler) sessionAttentionState(key string) session.AttentionState {
+	hub := h.sessionStreamHub()
+	if hub == nil {
+		return session.AttentionIdle
+	}
+	return hub.SessionAttentionState(key)
+}
+
+// handleSessionAck clears a session's done_unread / error_unread state and
+// broadcasts the update. Acking a running or waiting session is a no-op.
+func (h *HTTPHandler) handleSessionAck(w http.ResponseWriter, r *http.Request) {
+	key := strings.TrimSpace(chi.URLParam(r, "key"))
+	if key == "" {
+		respondError(w, http.StatusBadRequest, errInvalidRequest("session key required"))
+		return
+	}
+	rootID := strings.TrimSpace(r.URL.Query().Get("root"))
+	if rootID == "" && r.Body != nil {
+		var body struct {
+			RootID string `json:"root_id"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&body); err == nil {
+			rootID = strings.TrimSpace(body.RootID)
+		}
+	}
+	state := session.AttentionIdle
+	if hub := h.sessionStreamHub(); hub != nil {
+		state = hub.AckSessionAttention(rootID, key)
+	}
+	respondJSON(w, http.StatusOK, map[string]any{
+		"root_id":         rootID,
+		"session_key":     key,
+		"pending":         h.sessionIsPending(key),
+		"attention_state": string(state),
+	})
 }
 
 func (h *HTTPHandler) configuredShells() []commandexec.ShellSpec {
@@ -2845,8 +2919,19 @@ func managedDirResponse(dir fs.RootInfo) map[string]any {
 		resp["size"] = info.Size()
 		resp["mtime"] = info.ModTime().UTC().Format(time.RFC3339Nano)
 	}
+	isGitRepo := false
 	if ok, err := gitview.HasRepo(context.Background(), dir.RootPath); err == nil {
 		resp["is_git_repo"] = ok
+		isGitRepo = ok
+	}
+	if isGitRepo {
+		resp["vcs_kind"] = gitview.VcsKindGit
+		resp["is_svn_repo"] = false
+	} else if gitview.HasSvnWorkingCopy(context.Background(), dir.RootPath) {
+		resp["vcs_kind"] = gitview.VcsKindSvn
+		resp["is_svn_repo"] = true
+	} else {
+		resp["is_svn_repo"] = false
 	}
 	if ok, err := gitview.IsWorktree(dir.RootPath); err == nil {
 		resp["is_git_worktree"] = ok

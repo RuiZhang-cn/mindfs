@@ -377,6 +377,13 @@ func (h *WSHandler) broadcastSessionMetaUpdated(rootID string, sess *session.Ses
 		h.broadcastWS(WSResponse{Type: "session.meta.updated"})
 		return
 	}
+	attentionState := session.AttentionIdle
+	pending := false
+	if h.AppContext != nil {
+		hub := h.AppContext.GetSessionStreamHub()
+		attentionState = hub.SessionAttentionState(sess.Key)
+		pending = hub.SessionPending(sess.Key)
+	}
 	resp := WSResponse{
 		Type: "session.meta.updated",
 		Payload: map[string]any{
@@ -397,6 +404,8 @@ func (h *WSHandler) broadcastSessionMetaUpdated(rootID string, sess *session.Ses
 				"related_worktree":    sess.RelatedWorktree,
 				"pinned_at":           sess.PinnedAt,
 				"updated_at":          sess.UpdatedAt,
+				"pending":             pending,
+				"attention_state":     string(attentionState),
 			},
 		},
 	}
@@ -569,6 +578,8 @@ func (h *WSHandler) handleSessionAnswerQuestion(ctx context.Context, conn *webso
 		h.sendWSError(conn, clientID, req.ID, "session.answer_question_failed", err.Error())
 		return
 	}
+	// The user answered/approved: the turn is no longer blocked on them.
+	h.AppContext.GetSessionStreamHub().ResolveSessionAttentionInput(rootID, key, toolUseID)
 	if asyncAnswer {
 		if toolCall, getErr := manager.GetFullToolCall(ctx, key, toolUseID); getErr == nil {
 			h.AppContext.BroadcastSessionUpdate(rootID, key, agenttypes.Event{
@@ -1036,6 +1047,7 @@ func (h *WSHandler) runSessionMessage(job sessionMessageJob) {
 	}
 	log.Printf("[ws] session.done root=%s session=%s request=%s", rootID, key, requestID)
 	if userCanceled {
+		streamHub.MarkSessionCanceledByUser(rootID, key)
 		h.AppContext.BroadcastSessionDoneQuiet(rootID, key, requestID)
 	} else {
 		h.AppContext.BroadcastSessionDone(rootID, key, requestID)

@@ -1114,6 +1114,21 @@ func markActiveTurnCanceledByUser(rootID, sessionKey string) {
 	}
 }
 
+// TurnCanceledObserver is implemented by registries that track per-session
+// attention; an explicit user stop must settle to idle instead of an unread dot.
+type TurnCanceledObserver interface {
+	MarkSessionCanceledByUser(rootID, sessionKey string)
+}
+
+func (s *Service) notifyTurnCanceledByUser(rootID, sessionKey string) {
+	if s == nil || s.Registry == nil {
+		return
+	}
+	if observer, ok := s.Registry.(TurnCanceledObserver); ok {
+		observer.MarkSessionCanceledByUser(rootID, sessionKey)
+	}
+}
+
 // activeTurnCanceledByUser reports whether the running turn was stopped by an
 // explicit cancel (the user's stop button, a kanban cancel) rather than by a
 // disconnect or a runtime failure.
@@ -4415,6 +4430,7 @@ func (s *Service) CancelSessionTurn(ctx context.Context, in CancelSessionTurnInp
 			return nil
 		}
 		markActiveTurnCanceledByUser(in.RootID, key)
+		s.notifyTurnCanceledByUser(in.RootID, key)
 		active.cancel()
 		if active.session != nil {
 			if err := active.session.CancelCurrentTurn(); err != nil {
@@ -4432,6 +4448,7 @@ func (s *Service) CancelSessionTurn(ctx context.Context, in CancelSessionTurnInp
 		return nil
 	}
 	markActiveTurnCanceledByUser(in.RootID, current.Key)
+	s.notifyTurnCanceledByUser(in.RootID, current.Key)
 	if active.session != nil {
 		// Let the runtime emit its own turn boundary after interrupt. Canceling
 		// turnCtx first can dequeue the current waiter, so a late ResultMessage

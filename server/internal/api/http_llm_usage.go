@@ -2,10 +2,14 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -51,7 +55,7 @@ func (h *HTTPHandler) handleLLMUsageCompaction(w http.ResponseWriter, r *http.Re
 		respondLLMUsageError(w, err)
 		return
 	}
-	configFile, err := homePath(".omp", "agent", "config.yml")
+	configFile, err := h.resolveOMPConfigPath()
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, err)
 		return
@@ -72,6 +76,88 @@ func (h *HTTPHandler) handleLLMUsageCompaction(w http.ResponseWriter, r *http.Re
 		return
 	}
 	respondJSON(w, http.StatusOK, advice)
+}
+
+// handleLLMUsageModelHealth serves the recent 3-hour OMP provider/model health
+// summary plus the latest cclaude and antigravity quota snapshots.
+func (h *HTTPHandler) handleLLMUsageModelHealth(w http.ResponseWriter, r *http.Request) {
+	store := h.llmUsageStore()
+	if store == nil {
+		respondError(w, http.StatusServiceUnavailable, errServiceUnavailable("llm usage store unavailable"))
+		return
+	}
+	health, err := store.ModelHealth(r.Context())
+	if err != nil {
+		respondLLMUsageError(w, err)
+		return
+	}
+	respondJSON(w, http.StatusOK, health)
+}
+
+// handleLLMUsageCompactionApply writes one validated compaction.modelThresholds
+// entry into the local OMP config.yml. Strictly limited to direct loopback
+// requests (rejects any relayed/forwarded request with 403) and enforces E2EE
+// request proof when enabled.
+func (h *HTTPHandler) handleLLMUsageCompactionApply(w http.ResponseWriter, r *http.Request) {
+	if !isDirectLoopbackRequest(r) {
+		respondError(w, http.StatusForbidden, errors.New("compaction apply requires direct loopback access"))
+		return
+	}
+	if _, err := h.requireRequestProof(r); err != nil {
+		respondError(w, http.StatusUnauthorized, err)
+		return
+	}
+
+	var req struct {
+		Model     string `json:"model"`
+		Threshold string `json:"threshold"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+		respondError(w, http.StatusBadRequest, errInvalidRequest("invalid request payload"))
+		return
+	}
+	if _, err := llmstat.ValidateCompactionModel(req.Model); err != nil {
+		respondError(w, http.StatusBadRequest, errInvalidRequest(err.Error()))
+		return
+	}
+	if _, _, err := llmstat.ValidateCompactionThreshold(req.Threshold); err != nil {
+		respondError(w, http.StatusBadRequest, errInvalidRequest(err.Error()))
+		return
+	}
+
+	configFile, err := h.resolveOMPConfigPath()
+	if err != nil {
+		log.Printf("[llm-usage] resolve OMP config path: %v", err)
+		respondError(w, http.StatusInternalServerError, errors.New("unable to locate OMP config"))
+		return
+	}
+
+	result, err := llmstat.ApplyCompactionThreshold(configFile, req.Model, req.Threshold)
+	if err != nil {
+		switch {
+		case errors.Is(err, llmstat.ErrInvalidCompactionModel),
+			errors.Is(err, llmstat.ErrInvalidCompactionThreshold),
+			errors.Is(err, llmstat.ErrInvalidCompactionConfig):
+			respondError(w, http.StatusBadRequest, errInvalidRequest(err.Error()))
+		default:
+			log.Printf("[llm-usage] apply compaction threshold: %v", err)
+			respondError(w, http.StatusInternalServerError, errors.New("failed to update OMP compaction config"))
+		}
+		return
+	}
+
+	respondJSON(w, http.StatusOK, result)
+}
+
+func (h *HTTPHandler) resolveOMPConfigPath() (string, error) {
+	if h != nil && strings.TrimSpace(h.OMPConfigPath) != "" {
+		return strings.TrimSpace(h.OMPConfigPath), nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return "", errors.New("unable to resolve home directory")
+	}
+	return filepath.Join(home, ".omp", "agent", "config.yml"), nil
 }
 
 // handleLLMUsageSessions serves LLM usage aggregated by MindFS (or external) session.

@@ -1145,6 +1145,9 @@ func (s *AppContext) BroadcastSessionDone(rootID, sessionKey, requestID string) 
 // kanban scheduler without the session.done notification: a turn the user
 // aborted on purpose is not a finished reply worth pushing to their phone.
 func (s *AppContext) BroadcastSessionDoneQuiet(rootID, sessionKey, requestID string) {
+	if s != nil {
+		s.GetSessionStreamHub().MarkSessionCanceledByUser(rootID, sessionKey)
+	}
 	s.broadcastSessionDone(rootID, sessionKey, requestID, false)
 }
 
