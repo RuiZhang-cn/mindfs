@@ -10,7 +10,29 @@ import React, {
 import { createPortal } from "react-dom";
 import { AgentIcon } from "./AgentIcon";
 import { PinIcon } from "./PinIcon";
-import type { AgentStatus } from "../services/agents";
+import {
+  fetchAgents,
+  smokeAgent,
+  type AgentSmokeResult,
+  type AgentStatus,
+} from "../services/agents";
+import {
+  isAvailableACPAgent,
+  parseSmokeFailure,
+  SmokeSpinnerIcon,
+} from "./AgentMenuList";
+import {
+  fetchModelHealth,
+  getCachedModelHealth,
+  resolveModelHealthBadge,
+  type ModelHealthBadge,
+  type ModelHealthResponse,
+} from "../services/providerUsage";
+import {
+  badgeColors,
+  formatHealthBadgeText,
+  formatHealthTooltip,
+} from "./ProviderModelSelect";
 import { filterAgentModels, orderPinnedModels } from "./modelFiltering";
 import { getModelPins, getModelPinsRevision, setModelPinned, subscribeModelPins } from "../services/preferences";
 import { appPath } from "../services/base";
@@ -181,6 +203,33 @@ export function AgentSelector({
   const [restartingAgent, setRestartingAgent] = useState<string | null>(null);
   const [menuBodyHeight, setMenuBodyHeight] = useState<number | null>(null);
   const [modelSearch, setModelSearch] = useState("");
+  const [modelHealth, setModelHealth] = useState<ModelHealthResponse | null>(() => getCachedModelHealth());
+  const [smokingAgents, setSmokingAgents] = useState<Record<string, boolean>>({});
+  const [smokeResults, setSmokeResults] = useState<Record<string, AgentSmokeResult>>({});
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  useEffect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+    const cached = getCachedModelHealth();
+    if (cached) {
+      setModelHealth(cached);
+      return;
+    }
+    void fetchModelHealth().then((data) => {
+      if (!cancelled && data) {
+        setModelHealth(data);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen]);
   useSyncExternalStore(subscribeModelPins, getModelPinsRevision, getModelPinsRevision);
   const [pinsSaving, setPinsSaving] = useState(false);
   const [pinsError, setPinsError] = useState(false);
@@ -365,7 +414,7 @@ export function AgentSelector({
         Math.max(node.scrollHeight, AGENT_MENU_MIN_BODY_HEIGHT),
       ),
     );
-  }, [isOpen, submenuAgent, agents.length]);
+  }, [isOpen, submenuAgent, agents.length, smokeResults]);
 
   useLayoutEffect(() => {
     if (!isOpen || !menuRef.current) {
@@ -544,10 +593,97 @@ export function AgentSelector({
     [onAgentRestart, restartingAgent],
   );
 
+  const formatSmokeSummary = useCallback(
+    (agentName: string, result: AgentSmokeResult): string => {
+      if (result.ok) {
+        const parts: string[] = [t("agent.smokeSuccess", { name: agentName })];
+        const cleanVersion = String(result.version || "").trim().replace(/^v/i, "");
+        if (cleanVersion) {
+          parts.push(t("agent.smokeVersion", { version: cleanVersion }));
+        }
+        parts.push(t("agent.smokeLatency", { ms: Math.max(0, Math.round(result.latency_ms || 0)) }));
+        parts.push(t("agent.smokeRecycled", { count: result.recycled_idle_count || 0 }));
+        if ((result.active_kept_count || 0) > 0) {
+          parts.push(t("agent.smokeActiveKept", { count: result.active_kept_count }));
+        }
+        if ((result.model_count || 0) > 0) {
+          parts.push(t("agent.smokeModels", { count: result.model_count }));
+        }
+        return parts.join(" · ");
+      }
+      const { stage, detail } = parseSmokeFailure(result);
+      const reason = detail || t("agent.smokeUnknownError");
+      const base = stage
+        ? t("agent.smokeFailedStage", { name: agentName, stage, error: reason })
+        : t("agent.smokeFailedReason", { name: agentName, error: reason });
+      const extras: string[] = [];
+      if ((result.latency_ms || 0) > 0) {
+        extras.push(t("agent.smokeLatency", { ms: Math.round(result.latency_ms) }));
+      }
+      if ((result.recycled_idle_count || 0) > 0) {
+        extras.push(t("agent.smokeRecycled", { count: result.recycled_idle_count }));
+      }
+      return extras.length > 0 ? `${base} (${extras.join(" · ")})` : base;
+    },
+    [t],
+  );
+
+  const handleSmoke = useCallback(
+    async (agentName: string) => {
+      if (smokingAgents[agentName]) {
+        return;
+      }
+      setSmokingAgents((prev) => ({ ...prev, [agentName]: true }));
+      try {
+        const result = await smokeAgent(agentName);
+        if (!mountedRef.current) {
+          return;
+        }
+        setSmokeResults((prev) => ({ ...prev, [agentName]: result }));
+        void fetchAgents(true);
+      } catch (err) {
+        if (!mountedRef.current) {
+          return;
+        }
+        const message = err instanceof Error ? err.message : String(err || "");
+        setSmokeResults((prev) => ({
+          ...prev,
+          [agentName]: {
+            ok: false,
+            agent: agentName,
+            version: "",
+            latency_ms: 0,
+            model_count: 0,
+            recycled_idle_count: 0,
+            active_kept_count: 0,
+            stage: "request",
+            error: message || t("agent.smokeUnknownError"),
+          },
+        }));
+      } finally {
+        if (mountedRef.current) {
+          setSmokingAgents((prev) => {
+            if (!prev[agentName]) {
+              return prev;
+            }
+            const next = { ...prev };
+            delete next[agentName];
+            return next;
+          });
+        }
+      }
+    },
+    [smokingAgents, t],
+  );
+
   return (
     <div ref={dropdownRef} data-onboarding={onboardingId} style={{ position: "relative" }}>
       <style>{`
         @keyframes agent-refresh-spin {
+          from { transform: rotate(0deg); }
+          to { transform: rotate(360deg); }
+        }
+        @keyframes agent-menu-smoke-spin {
           from { transform: rotate(0deg); }
           to { transform: rotate(360deg); }
         }
@@ -784,6 +920,37 @@ export function AgentSelector({
                       >
                         ?
                       </button>
+                    ) : isAvailableACPAgent(a) ? (
+                      <button
+                        type="button"
+                        disabled={!!smokingAgents[a.name]}
+                        aria-label={t("agent.smokeRefreshTitle", { name: a.name })}
+                        title={t("agent.smokeRefreshTitle", { name: a.name })}
+                        onClick={(event) => {
+                          event.preventDefault();
+                          event.stopPropagation();
+                          void handleSmoke(a.name);
+                        }}
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          width: "18px",
+                          height: "18px",
+                          borderRadius: "6px",
+                          border: "none",
+                          padding: 0,
+                          background: "transparent",
+                          color: smokingAgents[a.name]
+                            ? "var(--accent-color, #3b82f6)"
+                            : "var(--text-secondary)",
+                          cursor: smokingAgents[a.name] ? "wait" : "pointer",
+                          opacity: smokingAgents[a.name] ? 0.85 : 0.75,
+                          justifySelf: "center",
+                        }}
+                      >
+                        <SmokeSpinnerIcon spinning={!!smokingAgents[a.name]} />
+                      </button>
                     ) : (
                       <span
                         aria-hidden="true"
@@ -828,6 +995,25 @@ export function AgentSelector({
                       />
                     )}
                   </div>
+                  {smokeResults[a.name] ? (
+                    <div
+                      role={smokeResults[a.name].ok ? "status" : "alert"}
+                      style={{
+                        fontSize: "10px",
+                        lineHeight: 1.35,
+                        padding: "3px 10px",
+                        whiteSpace: "normal",
+                        overflowWrap: "anywhere",
+                        wordBreak: "break-word",
+                        background: smokeResults[a.name].ok
+                          ? "rgba(22, 163, 74, 0.08)"
+                          : "rgba(220, 38, 38, 0.08)",
+                        color: smokeResults[a.name].ok ? "#15803d" : "#dc2626",
+                      }}
+                    >
+                      {formatSmokeSummary(a.name, smokeResults[a.name])}
+                    </div>
+                  ) : null}
                 </div>
               );
             })}
@@ -934,6 +1120,35 @@ export function AgentSelector({
                           d="M12 20q-3.35 0-5.675-2.325T4 12t2.325-5.675T12 4q1.725 0 3.3.712T18 6.75V5q0-.425.288-.712T19 4t.713.288T20 5v5q0 .425-.288.713T19 11h-5q-.425 0-.712-.288T13 10t.288-.712T14 9h3.2q-.8-1.4-2.187-2.2T12 6Q9.5 6 7.75 7.75T6 12t1.75 4.25T12 18q1.7 0 3.113-.862t2.187-2.313q.2-.35.563-.487t.737-.013q.4.125.575.525t-.025.75q-1.025 2-2.925 3.2T12 20"
                         />
                       </svg>
+                    </button>
+                  ) : isAvailableACPAgent(errorAgentStatus) ? (
+                    <button
+                      type="button"
+                      aria-label={t("agent.smokeRefreshTitle", { name: errorAgentStatus.name })}
+                      title={t("agent.smokeRefreshTitle", { name: errorAgentStatus.name })}
+                      disabled={!!smokingAgents[errorAgentStatus.name]}
+                      onClick={(event) => {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        void handleSmoke(errorAgentStatus.name);
+                      }}
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        width: "22px",
+                        height: "22px",
+                        borderRadius: "7px",
+                        border: "none",
+                        background: "transparent",
+                        color: "#d97706",
+                        cursor: smokingAgents[errorAgentStatus.name] ? "wait" : "pointer",
+                        opacity: smokingAgents[errorAgentStatus.name] ? 0.62 : 1,
+                        padding: 0,
+                        flex: "0 0 auto",
+                      }}
+                    >
+                      <SmokeSpinnerIcon spinning={!!smokingAgents[errorAgentStatus.name]} />
                     </button>
                   ) : null}
                 </div>
@@ -1072,6 +1287,7 @@ export function AgentSelector({
                           pinned={pinnedModelIDs.includes(item.id)}
                           pinDisabled={!pinReady || pinsSaving}
                           onTogglePin={() => void toggleModelPin(item.id)}
+                          healthBadge={resolveModelHealthBadge(modelHealth, item.id, submenuAgentStatus.name)}
                         />
                       ))
                     )}
@@ -1357,6 +1573,7 @@ function ModelMenuItem({
   pinned,
   pinDisabled,
   onTogglePin,
+  healthBadge,
 }: {
   item: NonNullable<AgentStatus["models"]>[number];
   selected: boolean;
@@ -1366,19 +1583,58 @@ function ModelMenuItem({
   pinned: boolean;
   pinDisabled: boolean;
   onTogglePin: () => void;
+  healthBadge?: ModelHealthBadge | null;
 }) {
   const { t } = useI18n();
   const pinLabel = `${t(pinned ? "agent.unpinModel" : "agent.pinModel")}：${item.name || item.id}`;
+  const baseTitle = item.description || item.id;
+  const buttonTitle = healthBadge ? formatHealthTooltip(t, baseTitle, healthBadge) : baseTitle;
+  const colors = healthBadge ? badgeColors(healthBadge.severity) : null;
   return (
     <div style={{ display: "flex", alignItems: "flex-start", borderTop: topBorder ? "1px solid var(--menu-divider)" : undefined, background: selected ? "rgba(59, 130, 246, 0.08)" : "transparent", opacity: item.hidden ? 0.66 : 1 }}>
     <button
       type="button"
       onClick={() => onSelect(agentName, item.id)}
       style={{ ...sectionItemStyle(selected), flex: "1 1 auto", background: "transparent", paddingRight: 4 }}
-      title={item.description || item.id}
+      title={buttonTitle}
     >
-      <span style={{ fontSize: "13px", fontWeight: 500 }}>
-        {item.name || item.id}
+      <span style={{ display: "inline-flex", alignItems: "center", gap: "6px", flexWrap: "wrap", maxWidth: "100%" }}>
+        <span style={{ fontSize: "13px", fontWeight: 500 }}>
+          {item.name || item.id}
+        </span>
+        {healthBadge && colors ? (
+          <span
+            data-health-severity={healthBadge.severity}
+            data-health-kind={healthBadge.kind}
+            style={{
+              flexShrink: 0,
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "4px",
+              padding: "1px 6px",
+              borderRadius: "999px",
+              fontSize: "10px",
+              fontWeight: 700,
+              lineHeight: 1.3,
+              whiteSpace: "nowrap",
+              color: colors.color,
+              background: colors.background,
+              border: colors.border,
+            }}
+          >
+            <span
+              aria-hidden="true"
+              style={{
+                width: "5px",
+                height: "5px",
+                borderRadius: "999px",
+                background: colors.dot,
+                flexShrink: 0,
+              }}
+            />
+            <span>{formatHealthBadgeText(t, healthBadge)}</span>
+          </span>
+        ) : null}
       </span>
       {item.description ? (
         <span

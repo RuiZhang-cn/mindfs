@@ -2662,6 +2662,7 @@ export function App({ onGoHome }: AppProps) {
     nonce: number;
   } | null>(null);
   const [projectTreeTab, setProjectTreeTab] = useState<ProjectTreeTab>("files");
+  const autoFetchedGitRootsRef = useRef<Set<string>>(new Set());
   const [worktreeItemsByRoot, setWorktreeItemsByRoot] = useState<Record<string, GitWorktreeItem[]>>({});
   const [worktreeLoadingByRoot, setWorktreeLoadingByRoot] = useState<Record<string, boolean>>({});
   const [worktreeErrorByRoot, setWorktreeErrorByRoot] = useState<Record<string, string>>({});
@@ -8251,6 +8252,16 @@ export function App({ onGoHome }: AppProps) {
 
     const currentRoot = currentRootIdRef.current;
     if (currentRoot && nextRootIds.includes(currentRoot)) {
+      const prevMeta = previousRootById[currentRoot];
+      const nextMeta = nextRootById[currentRoot];
+      const becameVcsRepo =
+        (nextMeta?.is_git_repo === true || nextMeta?.is_svn_repo === true) &&
+        prevMeta?.is_git_repo !== true &&
+        prevMeta?.is_svn_repo !== true;
+      if (becameVcsRepo) {
+        void refreshGitStatus(currentRoot);
+        void refreshGitHistory(currentRoot);
+      }
       return;
     }
 
@@ -8268,6 +8279,8 @@ export function App({ onGoHome }: AppProps) {
     loadManagedRootPayloads,
     loadMultiProjectSessionGroups,
     multiProjectSessionsEnabled,
+    refreshGitHistory,
+    refreshGitStatus,
     refreshMultiProjectReplyingSessions,
     replaceURLState,
   ]);
@@ -9635,6 +9648,31 @@ export function App({ onGoHome }: AppProps) {
     void refreshGitHistory(currentRootId);
     setGitDiff(null);
   }, [currentRootId, refreshGitHistory, refreshGitStatus]);
+
+  useEffect(() => {
+    if (projectTreeTab !== "git") {
+      autoFetchedGitRootsRef.current.clear();
+      return;
+    }
+    if (!currentRootId) {
+      return;
+    }
+    const rootMeta = managedRootByIdRef.current[currentRootId];
+    if (rootMeta?.is_git_repo !== true && rootMeta?.is_svn_repo !== true) {
+      return;
+    }
+    if (!gitStatusByRoot[currentRootId] && !gitStatusLoadingByRoot[currentRootId]) {
+      void refreshGitStatus(currentRootId);
+      void refreshGitHistory(currentRootId);
+    }
+  }, [
+    currentRootId,
+    gitStatusByRoot,
+    gitStatusLoadingByRoot,
+    projectTreeTab,
+    refreshGitHistory,
+    refreshGitStatus,
+  ]);
 
   useEffect(() => {
     let cancelled = false;
@@ -12996,6 +13034,13 @@ export function App({ onGoHome }: AppProps) {
       );
     }
     if (!rootGitStatus && !rootGitHistory && !rootGitStatusLoading && !rootGitHistoryLoading) {
+      if (projectTreeTab === "git" && !autoFetchedGitRootsRef.current.has(root)) {
+        autoFetchedGitRootsRef.current.add(root);
+        queueMicrotask(() => {
+          void refreshGitStatus(root);
+          void refreshGitHistory(root);
+        });
+      }
       return (
         <button
           type="button"

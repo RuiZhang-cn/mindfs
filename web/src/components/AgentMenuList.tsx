@@ -23,7 +23,7 @@ type SmokeToastState = {
   message: string;
 };
 
-function isAvailableACPAgent(agent: AgentStatus): boolean {
+export function isAvailableACPAgent(agent: AgentStatus): boolean {
   if (!agent.installed && !agent.available) {
     return false;
   }
@@ -35,7 +35,7 @@ function isAvailableACPAgent(agent: AgentStatus): boolean {
   return name !== "claude" && name !== "codex";
 }
 
-function parseSmokeFailure(result: AgentSmokeResult): { stage: string; detail: string } {
+export function parseSmokeFailure(result: AgentSmokeResult): { stage: string; detail: string } {
   const rawError = String(result.error || "").trim();
   const explicitStage = String(result.stage || "").trim();
   if (explicitStage) {
@@ -52,7 +52,7 @@ function parseSmokeFailure(result: AgentSmokeResult): { stage: string; detail: s
   return { stage: "", detail: rawError };
 }
 
-function SmokeSpinnerIcon({ spinning }: { spinning: boolean }) {
+export function SmokeSpinnerIcon({ spinning }: { spinning: boolean }) {
   return (
     <svg
       width="11"

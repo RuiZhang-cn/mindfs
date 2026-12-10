@@ -41,7 +41,7 @@ function formatQuotaWindowLabel(t: TranslateFn, windowKey?: string): string {
   }
 }
 
-function formatHealthBadgeText(t: TranslateFn, badge: ModelHealthBadge): string {
+export function formatHealthBadgeText(t: TranslateFn, badge: ModelHealthBadge): string {
   if (badge.kind === "quota_low") {
     return t("usage.health.badgeQuotaLow", { pct: formatHealthPct(badge.remainingPct) });
   }
@@ -51,7 +51,7 @@ function formatHealthBadgeText(t: TranslateFn, badge: ModelHealthBadge): string 
     : t("usage.health.badgeDegraded", { rate });
 }
 
-function formatHealthTooltip(t: TranslateFn, baseLabel: string, badge: ModelHealthBadge | null): string {
+export function formatHealthTooltip(t: TranslateFn, baseLabel: string, badge: ModelHealthBadge | null): string {
   if (!badge) return baseLabel;
   const parts: string[] = [];
   if (typeof badge.errorRate === "number" && typeof badge.requests === "number" && badge.requests > 0) {
@@ -80,7 +80,7 @@ function formatHealthTooltip(t: TranslateFn, baseLabel: string, badge: ModelHeal
   return `${baseLabel} — ${parts.join("；")}`;
 }
 
-function badgeColors(severity: ModelHealthBadge["severity"]): { color: string; background: string; border: string; dot: string } {
+export function badgeColors(severity: ModelHealthBadge["severity"]): { color: string; background: string; border: string; dot: string } {
   if (severity === "danger") {
     return {
       color: "#dc2626",
