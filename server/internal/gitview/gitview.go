@@ -30,6 +30,7 @@ type StatusItem struct {
 
 type StatusResult struct {
 	Available  bool         `json:"available"`
+	VcsKind    string       `json:"vcs_kind,omitempty"`
 	Branch     string       `json:"branch,omitempty"`
 	DirtyCount int          `json:"dirty_count"`
 	Items      []StatusItem `json:"items"`
@@ -68,6 +69,7 @@ type DiffResult struct {
 	Additions int                `json:"additions"`
 	Deletions int                `json:"deletions"`
 	Content   string             `json:"content"`
+	VcsKind   string             `json:"vcs_kind,omitempty"`
 	FileMeta  []fs.FileMetaEntry `json:"file_meta,omitempty"`
 }
 
@@ -87,6 +89,7 @@ type HistoryItem struct {
 
 type HistoryResult struct {
 	Available     bool          `json:"available"`
+	VcsKind       string        `json:"vcs_kind,omitempty"`
 	Items         []HistoryItem `json:"items"`
 	HasMore       bool          `json:"has_more"`
 	CommitMissing bool          `json:"commit_missing,omitempty"`
@@ -94,8 +97,9 @@ type HistoryResult struct {
 }
 
 type CommitFilesResult struct {
-	Commit string       `json:"commit"`
-	Items  []StatusItem `json:"items"`
+	Commit  string       `json:"commit"`
+	VcsKind string       `json:"vcs_kind,omitempty"`
+	Items   []StatusItem `json:"items"`
 }
 
 type ActionResult struct {
@@ -113,6 +117,11 @@ type repoContext struct {
 func InspectStatus(ctx context.Context, rootPath string) (StatusResult, error) {
 	repo, err := loadRepoContext(ctx, rootPath)
 	if err != nil {
+		if gitUnavailable(err) {
+			if svn, ok := loadSvnContext(ctx, rootPath); ok {
+				return svn.inspectStatus(ctx)
+			}
+		}
 		if errors.Is(err, exec.ErrNotFound) {
 			return StatusResult{}, err
 		}
@@ -127,6 +136,7 @@ func InspectStatus(ctx context.Context, rootPath string) (StatusResult, error) {
 	}
 	return StatusResult{
 		Available:  true,
+		VcsKind:    VcsKindGit,
 		Branch:     repo.branch,
 		DirtyCount: len(items),
 		Items:      items,
@@ -529,6 +539,11 @@ func RemoveWorktree(ctx context.Context, rootPath string) error {
 func ReadDiff(ctx context.Context, rootPath, relPath string) (DiffResult, error) {
 	repo, err := loadRepoContext(ctx, rootPath)
 	if err != nil {
+		if gitUnavailable(err) {
+			if svn, ok := loadSvnContext(ctx, rootPath); ok {
+				return svn.readDiff(ctx, relPath)
+			}
+		}
 		return DiffResult{}, err
 	}
 	items, err := repo.statusItems(ctx)
@@ -555,12 +570,18 @@ func ReadDiff(ctx context.Context, rootPath, relPath string) (DiffResult, error)
 		Additions: matched.Additions,
 		Deletions: matched.Deletions,
 		Content:   content,
+		VcsKind:   VcsKindGit,
 	}, nil
 }
 
 func ListHistory(ctx context.Context, rootPath string, limit int, beforeCommit, afterCommit string) (HistoryResult, error) {
 	repo, err := loadRepoContext(ctx, rootPath)
 	if err != nil {
+		if gitUnavailable(err) {
+			if svn, ok := loadSvnContext(ctx, rootPath); ok {
+				return svn.listHistory(ctx, limit, beforeCommit, afterCommit)
+			}
+		}
 		if errors.Is(err, exec.ErrNotFound) {
 			return HistoryResult{}, err
 		}
@@ -578,10 +599,10 @@ func ListHistory(ctx context.Context, rootPath string, limit int, beforeCommit, 
 	beforeCommit = strings.TrimSpace(beforeCommit)
 	afterCommit = strings.TrimSpace(afterCommit)
 	if beforeCommit != "" && !repo.commitExists(ctx, beforeCommit) {
-		return HistoryResult{Available: true, Items: []HistoryItem{}, CommitMissing: true, RemoteHead: repo.remoteHistoryHead(ctx)}, nil
+		return HistoryResult{Available: true, VcsKind: VcsKindGit, Items: []HistoryItem{}, CommitMissing: true, RemoteHead: repo.remoteHistoryHead(ctx)}, nil
 	}
 	if afterCommit != "" && !repo.commitExists(ctx, afterCommit) {
-		return HistoryResult{Available: true, Items: []HistoryItem{}, CommitMissing: true, RemoteHead: repo.remoteHistoryHead(ctx)}, nil
+		return HistoryResult{Available: true, VcsKind: VcsKindGit, Items: []HistoryItem{}, CommitMissing: true, RemoteHead: repo.remoteHistoryHead(ctx)}, nil
 	}
 	remoteHead := repo.remoteHistoryHead(ctx)
 
@@ -594,7 +615,7 @@ func ListHistory(ctx context.Context, rootPath string, limit int, beforeCommit, 
 			return HistoryResult{}, err
 		}
 		if len(parents) == 0 {
-			return HistoryResult{Available: true, Items: []HistoryItem{}, HasMore: false, RemoteHead: remoteHead}, nil
+			return HistoryResult{Available: true, VcsKind: VcsKindGit, Items: []HistoryItem{}, HasMore: false, RemoteHead: remoteHead}, nil
 		}
 		args = append(args, parents...)
 	}
@@ -611,12 +632,20 @@ func ListHistory(ctx context.Context, rootPath string, limit int, beforeCommit, 
 		items = items[:limit]
 	}
 	repo.markRemoteHistoryItems(ctx, items)
-	return HistoryResult{Available: true, Items: items, HasMore: hasMore, RemoteHead: remoteHead}, nil
+	return HistoryResult{Available: true, VcsKind: VcsKindGit, Items: items, HasMore: hasMore, RemoteHead: remoteHead}, nil
 }
 
 func ListCommitFiles(ctx context.Context, rootPath, commit string) (CommitFilesResult, error) {
 	repo, err := loadRepoContext(ctx, rootPath)
 	if err != nil {
+		if gitUnavailable(err) {
+			if svn, ok := loadSvnContext(ctx, rootPath); ok {
+				if strings.TrimSpace(commit) == "" {
+					return CommitFilesResult{}, errors.New("commit required")
+				}
+				return svn.commitFiles(ctx, commit)
+			}
+		}
 		return CommitFilesResult{}, err
 	}
 	commit = strings.TrimSpace(commit)
@@ -650,12 +679,20 @@ func ListCommitFiles(ctx context.Context, rootPath, commit string) (CommitFilesR
 			Deletions: stat[1],
 		})
 	}
-	return CommitFilesResult{Commit: commit, Items: items}, nil
+	return CommitFilesResult{Commit: commit, VcsKind: VcsKindGit, Items: items}, nil
 }
 
 func ReadCommitDiff(ctx context.Context, rootPath, commit, relPath string) (DiffResult, error) {
 	repo, err := loadRepoContext(ctx, rootPath)
 	if err != nil {
+		if gitUnavailable(err) {
+			if svn, ok := loadSvnContext(ctx, rootPath); ok {
+				if strings.TrimSpace(commit) == "" {
+					return DiffResult{}, errors.New("commit required")
+				}
+				return svn.readCommitDiff(ctx, commit, relPath)
+			}
+		}
 		return DiffResult{}, err
 	}
 	commit = strings.TrimSpace(commit)
@@ -701,12 +738,23 @@ func ReadCommitDiff(ctx context.Context, rootPath, commit, relPath string) (Diff
 		Additions: stat[0],
 		Deletions: stat[1],
 		Content:   content,
+		VcsKind:   VcsKindGit,
 	}, nil
 }
 
 func ReadRelatedFileDiff(ctx context.Context, rootPath, baseHead, relPath string) (RelatedFileDiffResult, error) {
 	repo, err := loadRepoContext(ctx, rootPath)
 	if err != nil {
+		if gitUnavailable(err) {
+			if svn, ok := loadSvnContext(ctx, rootPath); ok {
+				// SVN has no local commit graph: related-file diffs show the working copy.
+				diff, err := svn.readDiff(ctx, relPath)
+				if err != nil {
+					return RelatedFileDiffResult{}, err
+				}
+				return RelatedFileDiffResult{DiffResult: diff, Source: "worktree"}, nil
+			}
+		}
 		return RelatedFileDiffResult{}, err
 	}
 	baseHead = strings.TrimSpace(baseHead)
@@ -1024,6 +1072,7 @@ func (r repoContext) diffBetweenCommits(ctx context.Context, base, target, relPa
 		Additions: stat[0],
 		Deletions: stat[1],
 		Content:   content,
+		VcsKind:   VcsKindGit,
 	}, nil
 }
 
