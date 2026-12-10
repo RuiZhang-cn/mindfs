@@ -1,7 +1,13 @@
-import React, { useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { useI18n } from "../../i18n";
-import type { CompactionModelAdvice } from "../../services/providerUsage";
+import {
+  applyCompactionThreshold,
+  isLocalDesktopLoopback,
+  type CompactionModelAdvice,
+} from "../../services/providerUsage";
 import { formatMoney, formatPercent, formatTokens } from "./format";
+
+type ApplyToast = { kind: "success" | "error"; text: string };
 
 const VISIBLE = 6;
 const VIEW_WIDTH = 360;
@@ -94,11 +100,23 @@ function AdviceCurve({ item }: { item: CompactionModelAdvice }): React.JSX.Eleme
   );
 }
 
-function AdviceCard({ item }: { item: CompactionModelAdvice }): React.JSX.Element {
+function AdviceCard({
+  item,
+  canApply,
+  onToast,
+}: {
+  item: CompactionModelAdvice;
+  canApply: boolean;
+  onToast: (toast: ApplyToast) => void;
+}): React.JSX.Element {
   const { t } = useI18n();
   const [copied, setCopied] = useState(false);
+  const [applyState, setApplyState] = useState<"idle" | "applying" | "applied">("idle");
+  const [appliedThreshold, setAppliedThreshold] = useState("");
   const keep = !item.suggested_entry;
-  const configLine = keep ? "" : `"${item.provider}/${item.model}": ${item.suggested_entry}`;
+  const modelKey = `${item.provider}/${item.model}`;
+  const configLine = keep ? "" : `"${modelKey}": ${item.suggested_entry}`;
+  const isApplied = applyState === "applied" && appliedThreshold === item.suggested_entry;
   const source = item.current_trigger <= 0
     ? t("usage.compaction.sourceUnknown")
     : item.current_observed
@@ -121,6 +139,27 @@ function AdviceCard({ item }: { item: CompactionModelAdvice }): React.JSX.Elemen
       window.setTimeout(() => setCopied(false), 1500);
     } catch {
       setCopied(false);
+    }
+  };
+
+  const apply = async () => {
+    if (!canApply || keep || applyState === "applying" || isApplied) return;
+    setApplyState("applying");
+    try {
+      await applyCompactionThreshold(modelKey, item.suggested_entry);
+      setApplyState("applied");
+      setAppliedThreshold(item.suggested_entry);
+      onToast({
+        kind: "success",
+        text: t("usage.compaction.applySuccess", { model: modelKey, threshold: item.suggested_entry }),
+      });
+    } catch (err) {
+      setApplyState("idle");
+      const message = err instanceof Error ? err.message : String(err || "unknown error");
+      onToast({
+        kind: "error",
+        text: t("usage.compaction.applyFailed", { error: message }),
+      });
     }
   };
 
@@ -204,6 +243,28 @@ function AdviceCard({ item }: { item: CompactionModelAdvice }): React.JSX.Elemen
           <button type="button" onClick={() => void copy()} style={BUTTON_STYLE}>
             {copied ? t("usage.compaction.copied") : t("usage.compaction.copy")}
           </button>
+          {canApply ? (
+            <button
+              type="button"
+              onClick={() => void apply()}
+              disabled={applyState === "applying" || isApplied}
+              style={{
+                ...BUTTON_STYLE,
+                borderColor: isApplied ? "rgba(34, 197, 94, 0.45)" : "var(--accent-color, #2563eb)",
+                background: isApplied ? "rgba(34, 197, 94, 0.14)" : "var(--accent-color, #2563eb)",
+                color: isApplied ? "#15803d" : "#ffffff",
+                fontWeight: 600,
+                cursor: applyState === "applying" || isApplied ? "default" : "pointer",
+                opacity: applyState === "applying" ? 0.75 : 1,
+              }}
+            >
+              {applyState === "applying"
+                ? t("usage.compaction.applying")
+                : isApplied
+                  ? t("usage.compaction.applied")
+                  : t("usage.compaction.apply")}
+            </button>
+          ) : null}
         </div>
       ) : null}
 
@@ -240,9 +301,43 @@ export function CompactionAdviceSection({
 }): React.JSX.Element {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
+  const [toast, setToast] = useState<ApplyToast | null>(null);
+  const canApply = useMemo(() => isLocalDesktopLoopback(), []);
   const shown = expanded ? models : models.slice(0, VISIBLE);
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(null), toast.kind === "error" ? 5000 : 3500);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
+
   return (
     <section style={{ ...CARD, display: "block", marginBottom: 16 }}>
+      {toast ? (
+        <div
+          role={toast.kind === "error" ? "alert" : "status"}
+          onClick={() => setToast(null)}
+          style={{
+            position: "fixed",
+            right: 20,
+            bottom: 20,
+            zIndex: 10001,
+            maxWidth: "min(420px, calc(100vw - 40px))",
+            padding: "10px 14px",
+            borderRadius: 10,
+            fontSize: 13,
+            fontWeight: 600,
+            lineHeight: 1.45,
+            color: "#ffffff",
+            background: toast.kind === "error" ? "rgba(220, 38, 38, 0.96)" : "rgba(22, 163, 74, 0.96)",
+            boxShadow: "0 10px 28px rgba(15, 23, 42, 0.25)",
+            cursor: "pointer",
+            wordBreak: "break-word",
+          }}
+        >
+          {toast.text}
+        </div>
+      ) : null}
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 8, marginBottom: 4, flexWrap: "wrap" }}>
         <h2 style={{ fontSize: 16, margin: 0 }}>{t("usage.compaction.title")}</h2>
         {models.length > VISIBLE ? (
@@ -261,7 +356,7 @@ export function CompactionAdviceSection({
       ) : (
         <div style={{ display: "grid", gap: 12, gridTemplateColumns: "repeat(auto-fill, minmax(min(100%, 280px), 1fr))" }}>
           {shown.map((item) => (
-            <AdviceCard key={`${item.provider}/${item.model}`} item={item} />
+            <AdviceCard key={`${item.provider}/${item.model}`} item={item} canApply={canApply} onToast={setToast} />
           ))}
         </div>
       )}

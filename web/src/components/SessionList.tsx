@@ -7,6 +7,14 @@ import { useI18n, type Locale } from "../i18n";
 import { copyText } from "../services/clipboard";
 import { reportError } from "../services/error";
 import { sessionService } from "../services/session";
+import {
+  countInboxSessions,
+  countInboxSessionsInGroups,
+  filterAndSortInboxGroups,
+  filterAndSortInboxSessions,
+  resolveSessionAttentionState,
+  type AttentionState,
+} from "../services/sessionAttention";
 import type { ProjectSessionView } from "../hooks/useProjectSessionView";
 
 export type SessionType = "chat" | "plugin" | "command";
@@ -28,6 +36,7 @@ export type SessionItem = {
   pinned_at?: string | null;
   closed_at?: string;
   pending?: boolean;
+  attention_state?: AttentionState;
   related_files?: Array<{ path: string }>;
   search_seq?: number;
   search_snippet?: string;
@@ -64,6 +73,9 @@ type SessionListProps = {
   onLoadOlder?: () => void;
   loadingOlder?: boolean;
   hasMore?: boolean;
+  inboxOnly?: boolean;
+  onInboxOnlyToggle?: () => void;
+  inboxCount?: number;
 };
 
 const COLLAPSED_CHILD_SESSION_LIMIT = 3;
@@ -114,7 +126,75 @@ type ProjectSessionListProps = {
     session: SessionItem,
     options?: { beforeTime?: string },
   ) => Promise<{ hasMore?: boolean } | void> | { hasMore?: boolean } | void;
+  inboxOnly?: boolean;
+  onInboxOnlyToggle?: () => void;
+  inboxCount?: number;
 };
+
+function InboxFilterPill({
+  count,
+  active,
+  onClick,
+}: {
+  count: number;
+  active: boolean;
+  onClick: () => void;
+}) {
+  const { t } = useI18n();
+  const hasItems = count > 0;
+  return (
+    <button
+      type="button"
+      data-testid="session-inbox-filter"
+      aria-pressed={active}
+      title={t("sessionList.inboxFilterTooltip")}
+      onClick={onClick}
+      style={{
+        height: "24px",
+        padding: "0 9px",
+        borderRadius: "999px",
+        border: active
+          ? "1px solid rgba(217, 119, 6, 0.55)"
+          : hasItems
+            ? "1px solid rgba(245, 158, 11, 0.38)"
+            : "1px solid var(--border-color)",
+        background: active
+          ? "rgba(245, 158, 11, 0.16)"
+          : hasItems
+            ? "rgba(245, 158, 11, 0.08)"
+            : "transparent",
+        color: active
+          ? "#b45309"
+          : hasItems
+            ? "#d97706"
+            : "var(--text-secondary)",
+        fontSize: "11px",
+        fontWeight: active || hasItems ? 700 : 500,
+        display: "inline-flex",
+        alignItems: "center",
+        gap: "5px",
+        cursor: "pointer",
+        whiteSpace: "nowrap",
+        lineHeight: 1,
+        transition: "all 0.15s ease",
+      }}
+    >
+      {hasItems ? (
+        <span
+          aria-hidden="true"
+          style={{
+            width: "6px",
+            height: "6px",
+            borderRadius: "999px",
+            background: active ? "#d97706" : "#f59e0b",
+            flexShrink: 0,
+          }}
+        />
+      ) : null}
+      <span>{t("sessionList.inboxFilter", { count })}</span>
+    </button>
+  );
+}
 
 function ToggleRowButton({
   label,
@@ -316,9 +396,27 @@ export function SessionList({
   onLoadOlder,
   loadingOlder = false,
   hasMore = false,
+  inboxOnly,
+  onInboxOnlyToggle,
+  inboxCount,
 }: SessionListProps) {
   const { t } = useI18n();
-  const effectiveEmptyText = emptyText || t("sessionList.empty");
+  const [localInboxOnly, setLocalInboxOnly] = useState(false);
+  const activeInboxOnly = typeof inboxOnly === "boolean" ? inboxOnly : localInboxOnly;
+  const toggleInboxOnly = () => {
+    if (onInboxOnlyToggle) {
+      onInboxOnlyToggle();
+    } else {
+      setLocalInboxOnly((prev) => !prev);
+    }
+  };
+  const resolvedInboxCount = useMemo(
+    () => (typeof inboxCount === "number" ? inboxCount : countInboxSessions(sessions)),
+    [inboxCount, sessions],
+  );
+  const effectiveEmptyText = activeInboxOnly && !searchResultsMode
+    ? t("sessionList.inboxEmpty")
+    : emptyText || t("sessionList.empty");
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const searchBlurTimerRef = useRef<number | null>(null);
   const [expandedChildren, setExpandedChildren] = useState<Record<string, boolean>>({});
@@ -327,6 +425,11 @@ export function SessionList({
   const visibleSessions = useMemo(() => {
     if (searchResultsMode) {
       return sessions.map((session): VisibleSessionRow => ({ type: "session", session }));
+    }
+    if (activeInboxOnly) {
+      return filterAndSortInboxSessions(sessions).map(
+        (session): VisibleSessionRow => ({ type: "session", session }),
+      );
     }
     const childrenByParent = new Map<string, SessionItem[]>();
     const topLevel: SessionItem[] = [];
@@ -379,7 +482,7 @@ export function SessionList({
     };
     topLevel.forEach((item) => append(item));
     return out;
-  }, [childrenHasMore, expandedChildren, searchResultsMode, selectedKey, sessions]);
+  }, [activeInboxOnly, childrenHasMore, expandedChildren, searchResultsMode, selectedKey, sessions]);
   const childCountByParent = useMemo(() => {
     const counts = new Map<string, number>();
     const keys = new Set(sessions.map((item) => item.key));
@@ -512,6 +615,11 @@ export function SessionList({
                 </svg>
               </button>
             ) : null}
+            <InboxFilterPill
+              count={resolvedInboxCount}
+              active={activeInboxOnly}
+              onClick={toggleInboxOnly}
+            />
           </div>
         )}
         {headerAction ? (
@@ -626,8 +734,8 @@ export function SessionList({
       ) : null}
 
       <div style={{ flex: 1, minHeight: 0, overflow: "auto", padding: "8px" }}>
-        {!sessions.length ? (
-          emptyText ? (
+        {!visibleSessions.length ? (
+          effectiveEmptyText ? (
             <div
               style={{
                 fontSize: "12px",
@@ -699,7 +807,7 @@ export function SessionList({
                 />
               );
             })}
-            {hasMore ? (
+            {hasMore && !activeInboxOnly ? (
               <button
                 type="button"
                 onClick={onLoadOlder}
@@ -725,6 +833,10 @@ export function SessionList({
         @keyframes mindfs-bound-pulse {
           0%, 100% { opacity: 1; box-shadow: 0 0 0 1.5px rgba(37,99,235,0.14); }
           50% { opacity: 0.18; box-shadow: 0 0 0 4px rgba(37,99,235,0.08); }
+        }
+        @keyframes mindfs-amber-pulse {
+          0%, 100% { opacity: 1; box-shadow: 0 0 0 1.5px rgba(245,158,11,0.28); }
+          50% { opacity: 0.72; box-shadow: 0 0 0 4px rgba(245,158,11,0.12); }
         }
         @keyframes spin {
           from { transform: rotate(0deg); }
@@ -756,21 +868,46 @@ export function MultiProjectSessionList({
   onProjectClick,
   onLoadMoreProject,
   onLoadChildren,
+  inboxOnly,
+  onInboxOnlyToggle,
+  inboxCount,
 }: ProjectSessionListProps) {
   const { t } = useI18n();
+  const [localInboxOnly, setLocalInboxOnly] = useState(false);
+  const activeInboxOnly = typeof inboxOnly === "boolean" ? inboxOnly : localInboxOnly;
+  const toggleInboxOnly = () => {
+    if (onInboxOnlyToggle) {
+      onInboxOnlyToggle();
+    } else {
+      setLocalInboxOnly((prev) => !prev);
+    }
+  };
+  const resolvedInboxCount = useMemo(
+    () => (typeof inboxCount === "number" ? inboxCount : countInboxSessionsInGroups(groups)),
+    [groups, inboxCount],
+  );
   const [loadingFlat, setLoadingFlat] = useState(false);
-  const flatSessions = useMemo(() => groups.flatMap((group) =>
-    group.sessions.map((session) => ({
-      session: { ...session, root_id: session.root_id || group.rootId },
-    })),
-  ).sort((left, right) => {
-    const time = (session: SessionItem) => Date.parse(session.updated_at || "") || Date.parse(session.created_at || "") || 0;
-    const pinnedTime = (session: SessionItem) => Date.parse(session.pinned_at || "") || 0;
-    return pinnedTime(right.session) - pinnedTime(left.session)
-      || time(right.session) - time(left.session)
-      || left.session.root_id.localeCompare(right.session.root_id)
-      || left.session.key.localeCompare(right.session.key);
-  }), [groups]);
+  const flatSessions = useMemo(() => {
+    const items = groups.flatMap((group) =>
+      group.sessions.map((session) => ({
+        ...session,
+        root_id: session.root_id || group.rootId,
+      })),
+    );
+    if (activeInboxOnly) {
+      return filterAndSortInboxSessions(items).map((session) => ({ session }));
+    }
+    return items
+      .sort((left, right) => {
+        const time = (session: SessionItem) => Date.parse(session.updated_at || "") || Date.parse(session.created_at || "") || 0;
+        const pinnedTime = (session: SessionItem) => Date.parse(session.pinned_at || "") || 0;
+        return pinnedTime(right) - pinnedTime(left)
+          || time(right) - time(left)
+          || String(left.root_id || "").localeCompare(String(right.root_id || ""))
+          || left.key.localeCompare(right.key);
+      })
+      .map((session) => ({ session }));
+  }, [activeInboxOnly, groups]);
   const remainingGroups = groups.filter((group) =>
     group.totalCount > group.sessions.filter((session) => !session.parent_session_key).length,
   );
@@ -821,20 +958,21 @@ export function MultiProjectSessionList({
     }
     window.localStorage.setItem(PINNED_PROJECTS_STORAGE_KEY, JSON.stringify(pinnedProjects));
   }, [pinnedProjects]);
-  const orderedGroups = useMemo(
-    () =>
-      groups.slice().sort((left, right) => {
-        const leftPinnedAt = pinnedProjects[left.rootId] || 0;
-        const rightPinnedAt = pinnedProjects[right.rootId] || 0;
-        if (leftPinnedAt || rightPinnedAt) {
-          if (leftPinnedAt !== rightPinnedAt) {
-            return rightPinnedAt - leftPinnedAt;
-          }
+  const orderedGroups = useMemo(() => {
+    if (activeInboxOnly) {
+      return filterAndSortInboxGroups(groups);
+    }
+    return groups.slice().sort((left, right) => {
+      const leftPinnedAt = pinnedProjects[left.rootId] || 0;
+      const rightPinnedAt = pinnedProjects[right.rootId] || 0;
+      if (leftPinnedAt || rightPinnedAt) {
+        if (leftPinnedAt !== rightPinnedAt) {
+          return rightPinnedAt - leftPinnedAt;
         }
-        return 0;
-      }),
-    [groups, pinnedProjects],
-  );
+      }
+      return 0;
+    });
+  }, [activeInboxOnly, groups, pinnedProjects]);
   const togglePinnedProject = (rootId: string) => {
     setPinnedProjects((prev) => {
       const next = { ...prev };
@@ -1040,6 +1178,11 @@ export function MultiProjectSessionList({
               </svg>
             </button>
           ) : null}
+          <InboxFilterPill
+            count={resolvedInboxCount}
+            active={activeInboxOnly}
+            onClick={toggleInboxOnly}
+          />
         </div>
         {headerAction ? <div style={{ display: "inline-flex", alignItems: "center" }}>{headerAction}</div> : null}
       </div>
@@ -1051,6 +1194,11 @@ export function MultiProjectSessionList({
             {effectiveEmptyText}
           </div>
         ) : viewMode === "flat" ? (
+          flatSessions.length === 0 ? (
+            <div style={{ fontSize: "12px", color: "var(--text-secondary)", minHeight: "100%", padding: "12px 18px", display: "flex", alignItems: "center", justifyContent: "center", textAlign: "center", lineHeight: 1.6 }}>
+              {activeInboxOnly ? t("sessionList.inboxEmpty") : effectiveEmptyText}
+            </div>
+          ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
             {flatSessions.map(({ session }) => (
               <div key={`${session.root_id}:${session.key}`} data-session-root={session.root_id} data-session-key={session.key}>
@@ -1070,7 +1218,7 @@ export function MultiProjectSessionList({
                 />
               </div>
             ))}
-            {remainingGroups.length > 0 && onLoadMoreProject ? (
+            {!activeInboxOnly && remainingGroups.length > 0 && onLoadMoreProject ? (
               <ToggleRowButton
                 label={t(loadingFlat ? "sessionList.loading" : "sessionList.loadMore")}
                 loading={loadingFlat}
@@ -1080,16 +1228,23 @@ export function MultiProjectSessionList({
               />
             ) : null}
           </div>
+          )
+        ) : orderedGroups.length === 0 ? (
+          <div style={{ fontSize: "12px", color: "var(--text-secondary)", minHeight: "100%", padding: "12px 18px", display: "flex", alignItems: "center", justifyContent: "center", textAlign: "center", lineHeight: 1.6 }}>
+            {activeInboxOnly ? t("sessionList.inboxEmpty") : effectiveEmptyText}
+          </div>
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: "9px" }}>
             {orderedGroups.map((group) => {
               const expanded = !!expandedProjects[group.rootId];
               const pinned = !!pinnedProjects[group.rootId];
               const topLevelSessions = topLevelSessionsForGroup(group.sessions);
-              const sessions = expanded
+              const sessions = activeInboxOnly || expanded
                 ? group.sessions
                 : sessionsForTopLevelLimit(group.sessions, MULTI_PROJECT_VISIBLE_LIMIT);
-              const rows = buildRows(sessions, group.rootId);
+              const rows = activeInboxOnly
+                ? sessions.map((session): VisibleSessionRow => ({ type: "session", session }))
+                : buildRows(sessions, group.rootId);
               const childCountByParent = new Map<string, number>();
               const sessionKeys = new Set(group.sessions.map((item) => item.key));
               for (const item of group.sessions) {
@@ -1240,7 +1395,7 @@ export function MultiProjectSessionList({
                         />
                       );
                     })}
-                    {group.totalCount > MULTI_PROJECT_VISIBLE_LIMIT ? (
+                    {!activeInboxOnly && group.totalCount > MULTI_PROJECT_VISIBLE_LIMIT ? (
                       <ToggleRowButton
                         loading={projectLoading}
                         label={
@@ -1270,6 +1425,10 @@ export function MultiProjectSessionList({
         @keyframes mindfs-bound-pulse {
           0%, 100% { opacity: 1; box-shadow: 0 0 0 1.5px rgba(37,99,235,0.14); }
           50% { opacity: 0.18; box-shadow: 0 0 0 4px rgba(37,99,235,0.08); }
+        }
+        @keyframes mindfs-amber-pulse {
+          0%, 100% { opacity: 1; box-shadow: 0 0 0 1.5px rgba(245,158,11,0.28); }
+          50% { opacity: 0.72; box-shadow: 0 0 0 4px rgba(245,158,11,0.12); }
         }
         @keyframes spin {
           from { transform: rotate(0deg); }
@@ -1754,69 +1913,141 @@ function SessionCard({
 
       </div>
 
-      {!editing ? (
-        <div
-          style={{
-            flexShrink: 0,
-            minWidth: "24px",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "flex-end",
-            paddingLeft: "2px",
-          }}
-        >
-          {syncing ? (
-            <span
-              aria-label={t("sessionList.syncing")}
-              title={t("sessionList.syncing")}
-              style={{
-                width: "12px",
-                height: "12px",
-                borderRadius: "50%",
-                border: "1.5px solid rgba(100,116,139,0.35)",
-                borderTopColor: "var(--accent-color)",
-                display: "inline-block",
-                flexShrink: 0,
-                animation: "spin 0.8s linear infinite",
-              }}
-            />
-          ) : session.pending ? (
-            <span
-              aria-label={t("sessionList.replying")}
-              title={t("sessionList.replying")}
-              style={{
-                width: "8px",
-                height: "8px",
-                borderRadius: "999px",
-                flexShrink: 0,
-                boxSizing: "border-box",
-                border: "1.5px solid #2563eb",
-                background: "#2563eb",
-                animation: "mindfs-bound-pulse 2.2s ease-in-out infinite",
-                boxShadow: "0 0 0 1.5px rgba(37,99,235,0.14)",
-              }}
-            />
-          ) : (
-            <span
-              style={{
-                fontSize: "10px",
-                color: "var(--text-secondary)",
-                opacity: 0.8,
-                whiteSpace: "nowrap",
-                textAlign: "right",
-              }}
-            >
-              {formatTime(
-                isClosed && session.closed_at
-                  ? session.closed_at
-                  : session.updated_at || "",
-                locale,
-                t("time.justNow"),
-              )}
-            </span>
-          )}
-        </div>
-      ) : null}
+      {!editing ? (() => {
+        const attentionState = resolveSessionAttentionState(session);
+        const timeLabel = formatTime(
+          isClosed && session.closed_at
+            ? session.closed_at
+            : session.updated_at || "",
+          locale,
+          t("time.justNow"),
+        );
+        return (
+          <div
+            data-attention-state={attentionState}
+            style={{
+              flexShrink: 0,
+              minWidth: "24px",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "flex-end",
+              gap: "5px",
+              paddingLeft: "4px",
+            }}
+          >
+            {syncing ? (
+              <span
+                aria-label={t("sessionList.syncing")}
+                title={t("sessionList.syncing")}
+                style={{
+                  width: "12px",
+                  height: "12px",
+                  borderRadius: "50%",
+                  border: "1.5px solid rgba(100,116,139,0.35)",
+                  borderTopColor: "var(--accent-color)",
+                  display: "inline-block",
+                  flexShrink: 0,
+                  animation: "spin 0.8s linear infinite",
+                }}
+              />
+            ) : attentionState === "waiting_input" ? (
+              <span
+                data-attention-badge="waiting_input"
+                aria-label={t("sessionList.attention.waitingInputTooltip")}
+                title={t("sessionList.attention.waitingInputTooltip")}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: "4px",
+                  padding: "2px 6px",
+                  borderRadius: "999px",
+                  background: "rgba(245, 158, 11, 0.18)",
+                  border: "1px solid rgba(217, 119, 6, 0.55)",
+                  color: "#b45309",
+                  fontSize: "10px",
+                  fontWeight: 700,
+                  lineHeight: 1.2,
+                  whiteSpace: "nowrap",
+                  flexShrink: 0,
+                  animation: "mindfs-amber-pulse 1.8s ease-in-out infinite",
+                }}
+              >
+                <span
+                  aria-hidden="true"
+                  style={{
+                    width: "6px",
+                    height: "6px",
+                    borderRadius: "999px",
+                    background: "#d97706",
+                    flexShrink: 0,
+                  }}
+                />
+                <span>{t("sessionList.attention.waitingInput")}</span>
+              </span>
+            ) : attentionState === "running" ? (
+              <span
+                data-attention-badge="running"
+                aria-label={t("sessionList.replying")}
+                title={t("sessionList.replying")}
+                style={{
+                  width: "12px",
+                  height: "12px",
+                  borderRadius: "50%",
+                  border: "1.8px solid rgba(37,99,235,0.25)",
+                  borderTopColor: "#2563eb",
+                  display: "inline-block",
+                  flexShrink: 0,
+                  boxSizing: "border-box",
+                  animation: "spin 0.8s linear infinite",
+                }}
+              />
+            ) : (
+              <>
+                {attentionState === "done_unread" ? (
+                  <span
+                    data-attention-badge="done_unread"
+                    aria-label={t("sessionList.attention.doneUnread")}
+                    title={t("sessionList.attention.doneUnread")}
+                    style={{
+                      width: "8px",
+                      height: "8px",
+                      borderRadius: "999px",
+                      flexShrink: 0,
+                      background: "#2563eb",
+                      boxShadow: "0 0 0 2px rgba(37,99,235,0.18)",
+                    }}
+                  />
+                ) : attentionState === "error_unread" ? (
+                  <span
+                    data-attention-badge="error_unread"
+                    aria-label={t("sessionList.attention.errorUnread")}
+                    title={t("sessionList.attention.errorUnread")}
+                    style={{
+                      width: "8px",
+                      height: "8px",
+                      borderRadius: "999px",
+                      flexShrink: 0,
+                      background: "#ef4444",
+                      boxShadow: "0 0 0 2px rgba(239,68,68,0.20)",
+                    }}
+                  />
+                ) : null}
+                <span
+                  style={{
+                    fontSize: "10px",
+                    color: "var(--text-secondary)",
+                    opacity: 0.8,
+                    whiteSpace: "nowrap",
+                    textAlign: "right",
+                  }}
+                >
+                  {timeLabel}
+                </span>
+              </>
+            )}
+          </div>
+        );
+      })() : null}
 
       <div
         ref={menuRef}

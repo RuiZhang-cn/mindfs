@@ -1,14 +1,19 @@
 import React, { useEffect, useState } from "react";
 import {
   fetchGitCommitFiles,
+  isSvnHistory,
   type GitHistoryItem,
   type GitStatusItem,
+  type VcsKind,
 } from "../services/git";
 import { useI18n } from "../i18n";
+import { SvnBadge } from "./GitStatusPanel";
 
 type GitHistoryPanelProps = {
   rootId: string;
   items: GitHistoryItem[];
+  /** Optional; falls back to detecting SVN "r<rev>" hashes. */
+  vcsKind?: VcsKind;
   loading?: boolean;
   loadingMore?: boolean;
   hasMore?: boolean;
@@ -28,6 +33,7 @@ function renderStatusColor(status: string): string {
     case "R":
       return "#1d4ed8";
     case "??":
+    case "?":
       return "#7c3aed";
     default:
       return "#b45309";
@@ -62,6 +68,7 @@ function formatCommitTime(value: string, justNow: string): string {
 export function GitHistoryPanel({
   rootId,
   items,
+  vcsKind,
   loading = false,
   loadingMore = false,
   hasMore = false,
@@ -74,6 +81,7 @@ export function GitHistoryPanel({
   const { t } = useI18n();
   const [filesByCommit, setFilesByCommit] = useState<Record<string, GitStatusItem[]>>({});
   const [loadingFiles, setLoadingFiles] = useState<Record<string, boolean>>({});
+  const isSvn = isSvnHistory(vcsKind, items);
 
   if (!loading && items.length === 0) {
     return null;
@@ -114,6 +122,11 @@ export function GitHistoryPanel({
 
   return (
     <section style={{ padding: 0, flexShrink: 0, minWidth: 0 }}>
+      {isSvn && !loading ? (
+        <div style={{ display: "flex", alignItems: "center", gap: "6px", padding: compact ? "0 0 4px 0" : "0 10px 4px 14px" }}>
+          <SvnBadge title={t("git.svnReadOnlyHint")} />
+        </div>
+      ) : null}
       {loading ? (
         <div style={{ fontSize: "12px", color: "var(--text-secondary)", padding: "6px 10px 6px 14px" }}>{t("git.historyLoading")}</div>
       ) : (
@@ -139,8 +152,8 @@ export function GitHistoryPanel({
                 ) : null}
                 <span style={{ height: "30px", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 1 }}>
                   <span
-                    title={commit.remote === true ? t("git.remoteCommit") : t("git.localCommit")}
-                    aria-label={commit.remote === true ? t("git.remoteCommit") : t("git.localCommit")}
+                    title={isSvn ? `${t("git.svnRevision")} ${commit.hash}` : commit.remote === true ? t("git.remoteCommit") : t("git.localCommit")}
+                    aria-label={isSvn ? `${t("git.svnRevision")} ${commit.hash}` : commit.remote === true ? t("git.remoteCommit") : t("git.localCommit")}
                     style={{
                       width: "7px",
                       height: "7px",
@@ -169,6 +182,11 @@ export function GitHistoryPanel({
                     onMouseEnter={(e) => { e.currentTarget.style.background = "var(--selection-bg)"; }}
                     onMouseLeave={(e) => { e.currentTarget.style.background = isExpanded ? "var(--selection-bg)" : "transparent"; }}
                   >
+                    {isSvn ? (
+                      <span style={{ fontSize: "11px", fontWeight: 600, color: "#0e7490", fontVariantNumeric: "tabular-nums", flexShrink: 0 }}>
+                        {commit.hash}
+                      </span>
+                    ) : null}
                     <span style={{ flex: 1, minWidth: 0, fontSize: "12px", color: "var(--text-primary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                       {commit.message || commit.hash.slice(0, 8)}
                     </span>
@@ -203,7 +221,7 @@ export function GitHistoryPanel({
                         onMouseLeave={(e) => { e.currentTarget.style.background = "linear-gradient(180deg, rgba(59, 130, 246, 0.08), rgba(59, 130, 246, 0.03))"; }}
                       >
                         <span style={{ width: compact ? "18px" : "24px", color: renderStatusColor(file.status), fontSize: "12px", fontWeight: 700, flexShrink: 0 }}>
-                          {file.status === "??" ? "U" : file.status}
+                          {!isSvn && file.status === "??" ? "U" : file.status}
                         </span>
                         <span style={{ flex: 1, minWidth: 0, fontSize: "12px", color: "var(--text-primary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                           {file.path}

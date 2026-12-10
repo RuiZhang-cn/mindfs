@@ -3,6 +3,7 @@ import { useI18n } from "../i18n";
 import { isNativeShellRuntime } from "../services/runtime";
 import type { GitDiffPayload } from "../services/git";
 import { rootBadgeStyle } from "./rootBadgeStyle";
+import { SvnBadge } from "./GitStatusPanel";
 import {
   buildDiffLines,
   buildSideBySideRows,
@@ -228,6 +229,7 @@ export function GitDiffViewer({ diff, root, sideBySide = false, onPathClick, onS
   const unifiedRows = React.useMemo(() => buildUnifiedRows(lines), [lines]);
   const relatedSessions = React.useMemo(() => normalizeRelatedSessions(diff.file_meta), [diff.file_meta]);
   const displayPath = diff.display_path || diff.path;
+  const isSvn = diff.vcs_kind === "svn";
   const contentRootRef = React.useRef<HTMLDivElement | null>(null);
   const selectedStartLineRef = React.useRef<number | undefined>(undefined);
   const [openingInIDEA, setOpeningInIDEA] = React.useState(false);
@@ -383,7 +385,11 @@ export function GitDiffViewer({ diff, root, sideBySide = false, onPathClick, onS
             </div>
           ) : null}
           <div style={{ marginLeft: "auto", display: "inline-flex", alignItems: "center", gap: "8px", fontSize: "11px", color: "var(--text-secondary)", minWidth: 0, flexShrink: 0 }}>
-            <span>{renderStatusLabel(diff.status)}</span>
+            {isSvn ? (
+              <SvnBadge title={diff.commit ? `${t("git.svnRevision")} ${diff.commit}` : t("git.svnReadOnlyHint")} />
+            ) : null}
+            {isSvn && diff.commit ? <span style={{ fontVariantNumeric: "tabular-nums" }}>{diff.commit}</span> : null}
+            <span>{isSvn ? diff.status : renderStatusLabel(diff.status)}</span>
             {renderLineStat(diff.additions, "+")}
             {renderLineStat(diff.deletions, "-")}
             {onOpenInIDEA && !isNativeShellRuntime() && displayPath ? (

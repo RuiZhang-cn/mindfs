@@ -46,6 +46,9 @@ function setup({ proof } = {}) {
           hasSecret: () => false,
         },
       };
+      if (name === "./sessionAttention") return {
+        normalizeAttentionState: (value, fallback) => value ?? (fallback ? "done_unread" : "idle"),
+      };
       throw new Error(`Unexpected import: ${name}`);
     },
     window: {

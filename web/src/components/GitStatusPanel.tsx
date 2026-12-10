@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
+  createSvnBackup,
   fetchGitBranches,
   type GitBranchItem,
   type GitStatusItem,
@@ -38,7 +39,12 @@ function renderStatusColor(status: string): string {
     case "R":
       return "#1d4ed8";
     case "??":
+    case "?":
       return "#7c3aed";
+    case "!":
+      return "#be123c";
+    case "U":
+      return "#c2410c";
     default:
       return "#b45309";
   }
@@ -59,6 +65,44 @@ function renderStatusLabel(status: string): string {
   }
   return status;
 }
+
+export function SvnBadge({ title }: { title?: string }) {
+  return (
+    <span
+      title={title}
+      style={{
+        display: "inline-flex",
+        alignItems: "center",
+        height: "16px",
+        padding: "0 5px",
+        borderRadius: "4px",
+        border: "1px solid rgba(14, 116, 144, 0.35)",
+        background: "rgba(14, 116, 144, 0.08)",
+        color: "#0e7490",
+        fontSize: "10px",
+        fontWeight: 700,
+        letterSpacing: "0.04em",
+        flexShrink: 0,
+      }}
+    >
+      SVN
+    </span>
+  );
+}
+
+function SnapshotIcon() {
+  return (
+    <svg width="1em" height="1em" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M0 0h24v24H0z" fill="none" />
+      <path
+        fill="currentColor"
+        d="M5 4h11l3 3v12a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1zm2 2v4h8V6zm5 7a2.5 2.5 0 1 0 0 5a2.5 2.5 0 0 0 0-5"
+      />
+    </svg>
+  );
+}
+
+type PanelToast = { kind: "success" | "error"; text: string };
 
 function compactPath(path: string): string {
   const normalized = String(path || "").replace(/\\/g, "/").replace(/\/+$/g, "");
@@ -221,6 +265,16 @@ export function GitStatusPanel({
   const [actionBusy, setActionBusy] = useState("");
   const [selectedActionPath, setSelectedActionPath] = useState("");
   const [hoveredActionPath, setHoveredActionPath] = useState("");
+  const [toast, setToast] = useState<PanelToast | null>(null);
+  const isSvn = status?.vcs_kind === "svn";
+
+  useEffect(() => {
+    if (!toast) {
+      return;
+    }
+    const timer = window.setTimeout(() => setToast(null), toast.kind === "error" ? 6000 : 4500);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
 
   useEffect(() => {
     if (!branchMenuOpen) {
@@ -236,7 +290,7 @@ export function GitStatusPanel({
   }, [branchMenuOpen]);
 
   useEffect(() => {
-    if (!branchMenuOpen || !rootId) {
+    if (!branchMenuOpen || !rootId || isSvn) {
       return;
     }
     let cancelled = false;
@@ -261,7 +315,7 @@ export function GitStatusPanel({
     return () => {
       cancelled = true;
     };
-  }, [branchMenuOpen, rootId]);
+  }, [branchMenuOpen, rootId, isSvn]);
 
   const runPanelAction = async (key: string, action?: () => void | Promise<void>) => {
     if (!action || actionBusy) {
@@ -289,8 +343,71 @@ export function GitStatusPanel({
     });
   };
 
+  const runSvnBackup = async () => {
+    if (!rootId || actionBusy) {
+      return;
+    }
+    await runPanelAction("svn-backup", async () => {
+      try {
+        const result = await createSvnBackup(rootId);
+        const skippedCount = result.skipped?.length || 0;
+        const text = t("git.svnBackupSuccess", { count: result.file_count, path: result.path })
+          + (skippedCount > 0 ? t("git.svnBackupSkipped", { count: skippedCount }) : "");
+        setToast({ kind: "success", text });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        setToast({ kind: "error", text: t("git.svnBackupFailed", { error: message }) });
+      }
+    });
+  };
+
+  const svnStatusTitle = (code: string): string | undefined => {
+    if (!isSvn) {
+      return undefined;
+    }
+    switch (code) {
+      case "?":
+        return t("git.svnStatusUnversioned");
+      case "!":
+        return t("git.svnStatusMissing");
+      case "U":
+        return t("git.svnStatusConflicted");
+      default:
+        return undefined;
+    }
+  };
+
+  const toastNode = toast ? (
+    <div
+      role="status"
+      aria-live="polite"
+      onClick={() => setToast(null)}
+      style={{
+        position: "fixed",
+        bottom: "24px",
+        left: "50%",
+        transform: "translateX(-50%)",
+        zIndex: 1000,
+        maxWidth: "min(640px, calc(100vw - 32px))",
+        padding: "10px 14px",
+        borderRadius: "10px",
+        background: toast.kind === "error" ? "rgba(239, 68, 68, 0.95)" : "rgba(22, 163, 74, 0.95)",
+        color: "#fff",
+        fontSize: "13px",
+        fontWeight: 500,
+        lineHeight: 1.45,
+        boxShadow: "0 4px 12px rgba(0,0,0,0.15)",
+        whiteSpace: "pre-wrap",
+        overflowWrap: "anywhere",
+        cursor: "pointer",
+      }}
+    >
+      {toast.text}
+    </div>
+  ) : null;
+
   if (!loading && (!status || status.available !== true)) {
-    return null;
+    return toastNode;
   }
 
   const items = status?.items || [];
@@ -319,8 +436,8 @@ export function GitStatusPanel({
       >
         <div style={{ display: "flex", alignItems: "center", gap: compact ? "6px" : "8px", minWidth: 0, overflow: "visible" }}>
           <span
-            title={t("git.changes")}
-            aria-label={t("git.changes")}
+            title={isSvn ? t("git.svnChanges") : t("git.changes")}
+            aria-label={isSvn ? t("git.svnChanges") : t("git.changes")}
             style={{
               width: "18px",
               height: "18px",
@@ -338,7 +455,27 @@ export function GitStatusPanel({
               />
             </svg>
           </span>
-          {status?.branch ? (
+          {isSvn ? <SvnBadge title={t("git.svnReadOnlyHint")} /> : null}
+          {isSvn && status?.branch ? (
+            <span
+              className="mindfs-git-branch-label"
+              title={t("git.svnBranch", { branch: status.branch })}
+              style={{
+                minWidth: 0,
+                flex: "1 1 auto",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+                fontSize: "12px",
+                fontWeight: 600,
+                color: "var(--text-primary)",
+                padding: "3px 2px",
+              }}
+            >
+              {status.branch}
+            </span>
+          ) : null}
+          {!isSvn && status?.branch ? (
             <div
               ref={branchMenuRef}
               className={compact ? "mindfs-git-branch-wrap mindfs-git-branch-wrap-compact" : "mindfs-git-branch-wrap"}
@@ -465,7 +602,42 @@ export function GitStatusPanel({
           ) : null}
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: "1px", flex: "0 0 auto", minWidth: "fit-content" }}>
-          {showHeaderActions ? (
+          {showHeaderActions && isSvn ? (
+            <button
+              type="button"
+              title={t("git.svnBackupTitle")}
+              aria-label={t("git.svnBackup")}
+              disabled={!rootId || !!actionBusy || loading}
+              onClick={(event) => {
+                event.stopPropagation();
+                void runSvnBackup();
+              }}
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "3px",
+                height: "20px",
+                padding: "0 6px",
+                marginRight: "4px",
+                border: "1px solid var(--border-color)",
+                borderRadius: "6px",
+                background: "transparent",
+                color: "var(--text-secondary)",
+                fontSize: "11px",
+                fontWeight: 600,
+                cursor: !rootId || actionBusy || loading ? "not-allowed" : "pointer",
+                opacity: !rootId || actionBusy || loading ? 0.55 : 1,
+                whiteSpace: "nowrap",
+                flexShrink: 0,
+              }}
+            >
+              <SnapshotIcon />
+              {compact ? null : (
+                <span>{actionBusy === "svn-backup" ? t("git.svnBackingUp") : t("git.svnBackup")}</span>
+              )}
+            </button>
+          ) : null}
+          {showHeaderActions && !isSvn ? (
             <>
               <GitIconButton
                 title={actionBusy === "pull" ? t("git.pulling") : "Git pull"}
@@ -536,7 +708,7 @@ export function GitStatusPanel({
       </div>
       ) : null}
 
-      {showHeaderActions && commitOpen ? (
+      {showHeaderActions && !isSvn && commitOpen ? (
         <div
           style={{
             display: "flex",
@@ -658,8 +830,11 @@ export function GitStatusPanel({
                     : "linear-gradient(180deg, rgba(59, 130, 246, 0.08), rgba(59, 130, 246, 0.03))";
                 }}
               >
-                <span style={{ width: compact ? "18px" : "24px", color: renderStatusColor(item.status), fontSize: "12px", fontWeight: 700, flexShrink: 0 }}>
-                  {renderStatusLabel(item.status)}
+                <span
+                  title={svnStatusTitle(item.status)}
+                  style={{ width: compact ? "18px" : "24px", color: renderStatusColor(item.status), fontSize: "12px", fontWeight: 700, flexShrink: 0 }}
+                >
+                  {isSvn ? item.status : renderStatusLabel(item.status)}
                 </span>
                 <span title={item.display_path || item.path} style={{ flex: 1, minWidth: 0, fontSize: "12px", color: "var(--text-primary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                   {compactPath(item.display_path || item.path)}
@@ -693,6 +868,8 @@ export function GitStatusPanel({
                     >
                       <OpenFileIcon />
                     </GitIconButton>
+                    {isSvn ? null : (
+                    <>
                     <GitIconButton
                       title={t("git.discardChanges")}
                       disabled={!onDiscardItem || !!actionBusy}
@@ -715,6 +892,8 @@ export function GitStatusPanel({
                     >
                       {item.staged === true ? <UnstageIcon /> : <StageIcon />}
                     </GitIconButton>
+                    </>
+                    )}
                   </span>
                 ) : null}
               </div>
@@ -722,6 +901,7 @@ export function GitStatusPanel({
           })}
         </div>
       )}
+      {toastNode}
     </section>
   );
 }

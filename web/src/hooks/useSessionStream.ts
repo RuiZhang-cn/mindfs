@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   sessionService,
+  type AttentionState,
   type CompactNotice,
   type ExchangeAux,
   type PlanUpdate,
@@ -8,6 +9,11 @@ import {
   type ToolCall,
   type TokenUsage,
 } from "../services/session";
+import {
+  isAwaitingUserToolCallEvent,
+  normalizeAttentionState,
+  resolveSessionAttentionState,
+} from "../services/sessionAttention";
 import { translateNow } from "../i18n";
 import { isPlaceholderAssistantText } from "../services/assistantText";
 import { settleRunningTools } from "../components/stream/toolCallModel";
@@ -69,6 +75,7 @@ type UseSessionStreamResult = {
   isStreaming: boolean;
   streamVersion: number;
   streamStatusText: string;
+  attentionState: AttentionState;
 };
 
 type ContextWindowLike = {
@@ -477,10 +484,17 @@ export function useSessionStream(
   exchangeAux: ExchangeAuxMapLike = {},
   sessionContextWindow?: ContextWindowLike,
   sessionPending = false,
+  initialAttentionState?: AttentionState,
 ): UseSessionStreamResult {
   const [isStreaming, setIsStreaming] = useState(false);
   const [streamVersion, setStreamVersion] = useState(0);
   const [streamStatusText, setStreamStatusText] = useState("");
+  const [attentionState, setAttentionState] = useState<AttentionState>(() =>
+    resolveSessionAttentionState({
+      attention_state: initialAttentionState,
+      pending: sessionPending,
+    }),
+  );
 
   const baseTimeline = useMemo(
     () =>
@@ -492,10 +506,20 @@ export function useSessionStream(
   );
 
   useEffect(() => {
+    setAttentionState(
+      resolveSessionAttentionState({
+        attention_state: initialAttentionState,
+        pending: sessionPending,
+      }),
+    );
+  }, [sessionKey, sessionPending, initialAttentionState]);
+
+  useEffect(() => {
     setStreamVersion(0);
     setStreamStatusText("");
     if (!sessionKey) {
       setIsStreaming(false);
+      setAttentionState("idle");
       return;
     }
     setIsStreaming(
@@ -512,6 +536,13 @@ export function useSessionStream(
         }
         if (event.type === "message_chunk") {
           setStreamStatusText("");
+        }
+        if (event.type === "tool_call" || event.type === "tool_call_update") {
+          if (isAwaitingUserToolCallEvent(event.data)) {
+            setAttentionState("waiting_input");
+          } else {
+            setAttentionState((prev) => (prev === "waiting_input" ? "running" : prev));
+          }
         }
         if (event.type === "message_done") {
           return;
@@ -533,8 +564,22 @@ export function useSessionStream(
       },
     });
 
+    const unsubscribeEvents = sessionService.subscribeEvents((event) => {
+      if (event.type !== "session.attention") {
+        return;
+      }
+      const targetKey =
+        event.sessionKey || String(event.payload?.session_key || "");
+      if (targetKey !== sessionKey) {
+        return;
+      }
+      const next = normalizeAttentionState(event.payload?.attention_state);
+      setAttentionState(next);
+    });
+
     return () => {
       unsubscribe();
+      unsubscribeEvents();
     };
   }, [sessionKey, sessionPending]);
 
@@ -548,5 +593,6 @@ export function useSessionStream(
     isStreaming,
     streamVersion,
     streamStatusText,
+    attentionState,
   };
 }

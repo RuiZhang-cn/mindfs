@@ -1,6 +1,12 @@
 import { appURL, wsURL } from "./base";
 import { protectedFetch, protectedJSON } from "./api";
 import { e2eeService } from "./e2ee";
+import {
+  normalizeAttentionState,
+  type AttentionState,
+} from "./sessionAttention";
+
+export type { AttentionState };
 
 // Session service for managing agent sessions
 
@@ -159,6 +165,8 @@ export type Session = {
   related_files?: RelatedFile[];
   related_worktree?: RelatedWorktree | null;
   pinned_at?: string | null;
+  pending?: boolean;
+  attention_state?: AttentionState;
   exchange_aux?: Record<string, ExchangeAux[]>;
   exchanges?: Array<{
     seq?: number;
@@ -1338,11 +1346,15 @@ class SessionService {
     sessionKey: string,
     seq?: number,
     historyRevision = 0,
+    options?: { ack?: boolean },
   ): Promise<Session | null> {
     try {
       const params = new URLSearchParams({ root: rootId, history_revision: String(historyRevision) });
       if (typeof seq === "number" && seq > 0) {
         params.set("seq", String(seq));
+      }
+      if (options?.ack) {
+        params.set("ack", "1");
       }
       const data = await protectedJSON<Session>(
         appURL(`/api/sessions/${encodeURIComponent(sessionKey)}`, params),
@@ -1350,6 +1362,48 @@ class SessionService {
       return data as Session;
     } catch (err) {
       console.error("[Session] Failed to get session:", err);
+      return null;
+    }
+  }
+
+  async ackSessionAttention(
+    rootId: string,
+    sessionKey: string,
+  ): Promise<{
+    root_id: string;
+    session_key: string;
+    attention_state: AttentionState;
+    pending?: boolean;
+  } | null> {
+    if (!sessionKey) {
+      return null;
+    }
+    try {
+      const params = new URLSearchParams();
+      if (rootId) {
+        params.set("root", rootId);
+      }
+      const data = await protectedJSON<{
+        root_id?: string;
+        session_key?: string;
+        attention_state?: string;
+        pending?: boolean;
+      }>(
+        appURL(`/api/sessions/${encodeURIComponent(sessionKey)}/ack`, params),
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ root_id: rootId }),
+        },
+      );
+      return {
+        root_id: String(data?.root_id || rootId || ""),
+        session_key: String(data?.session_key || sessionKey),
+        attention_state: normalizeAttentionState(data?.attention_state),
+        pending: typeof data?.pending === "boolean" ? data.pending : undefined,
+      };
+    } catch (err) {
+      console.warn("[Session] Failed to ack session attention:", err);
       return null;
     }
   }
@@ -2151,13 +2205,15 @@ export async function setCachedSessionRelatedFiles(
 export async function syncSession(
   rootId: string,
   sessionKey: string,
-  options?: { full?: boolean },
+  options?: { full?: boolean; ack?: boolean },
 ): Promise<SyncSessionResult> {
   const base = await getCachedSession(rootId, sessionKey);
   const seq = getSessionMaxSeq(base);
   const incoming = options?.full
     ? await sessionService.syncExternalSession(rootId, sessionKey, seq, base?.history_revision || 0)
-    : await sessionService.getSession(rootId, sessionKey, seq, base?.history_revision || 0);
+    : await sessionService.getSession(rootId, sessionKey, seq, base?.history_revision || 0, {
+        ack: options?.ack,
+      });
   if (!incoming) {
     return { session: base, hasDelta: false };
   }

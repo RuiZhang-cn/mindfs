@@ -155,6 +155,15 @@ import {
   mergeSessionItems,
   promotePendingSessionInList,
 } from "./services/sessionListMerge";
+import {
+  countInboxSessions,
+  countInboxSessionsInGroups,
+  isUnreadAttentionState,
+  normalizeAttentionState,
+  resolveSessionAttentionState,
+  shouldAutoAckSession,
+  type AttentionState,
+} from "./services/sessionAttention";
 // 直接导入标准组件
 import { AppShell } from "./layout/AppShell";
 import { ModeIcon } from "./components/ModeIcon";
@@ -421,6 +430,7 @@ export type SessionItem = {
     token_usage?: TokenUsage;
   }>;
   pending?: boolean;
+  attention_state?: AttentionState;
 };
 
 type MultiProjectSessionGroup = {
@@ -602,6 +612,10 @@ function toSessionItem(
           ? session.related_worktree
           : undefined,
     pending: typeof session?.pending === "boolean" ? session.pending : undefined,
+    attention_state:
+      typeof session?.attention_state === "string"
+        ? normalizeAttentionState(session.attention_state)
+        : undefined,
   };
 }
 type Exchange = {
@@ -693,6 +707,8 @@ type ManagedRootPayload = {
   display_name?: string;
   root_path?: string;
   is_git_repo?: boolean;
+  is_svn_repo?: boolean;
+  vcs_kind?: "git" | "svn";
   is_git_worktree?: boolean;
   size?: number;
   mtime?: string;
@@ -1592,6 +1608,8 @@ export function App({ onGoHome }: AppProps) {
   const [sessionSearchAppliedQuery, setSessionSearchAppliedQuery] = useState("");
   const [sessionSearchResults, setSessionSearchResults] = useState<SessionItem[]>([]);
   const [sessionSearchLoading, setSessionSearchLoading] = useState(false);
+  const [sessionInboxOnly, setSessionInboxOnly] = useState(false);
+  const attentionStateByKeyRef = useRef<Record<string, AttentionState>>({});
   const [syncingSessionKeys, setSyncingSessionKeys] = useState<Set<string>>(
     () => new Set(),
   );
@@ -3360,11 +3378,182 @@ export function App({ onGoHome }: AppProps) {
     (groups: MultiProjectSessionGroup[], pendingByKey: Record<string, boolean>) =>
       groups.map((group) => ({
         ...group,
-        sessions: group.sessions.map((session) => ({
-          ...(session as any),
-          pending: !!pendingByKey[rootSessionKey(group.rootId, session.key || session.session_key)],
-        }) as SessionItem),
+        sessions: group.sessions.map((session) => {
+          const compositeKey = rootSessionKey(group.rootId, session.key || session.session_key);
+          const trackedAttention = attentionStateByKeyRef.current[compositeKey];
+          const nextPending =
+            !!pendingByKey[compositeKey] ||
+            (trackedAttention === "running" || trackedAttention === "waiting_input");
+          const nextAttention =
+            trackedAttention !== undefined
+              ? trackedAttention
+              : session.attention_state;
+          return {
+            ...(session as any),
+            pending: nextPending,
+            ...(nextAttention !== undefined ? { attention_state: nextAttention } : {}),
+          } as SessionItem;
+        }),
       })),
+    [rootSessionKey],
+  );
+  const applySessionAttentionUpdate = useCallback(
+    (
+      rootID: string | null | undefined,
+      sessionKey: string | null | undefined,
+      attentionState: AttentionState,
+      pending?: boolean,
+    ) => {
+      const resolvedKey = String(sessionKey || "").trim();
+      if (!resolvedKey) {
+        return;
+      }
+      const resolvedRoot =
+        String(rootID || "").trim() || currentRootIdRef.current || "";
+      const compositeKey = resolvedRoot ? rootSessionKey(resolvedRoot, resolvedKey) : "";
+      if (compositeKey) {
+        if (attentionState === "idle") {
+          delete attentionStateByKeyRef.current[compositeKey];
+        } else {
+          attentionStateByKeyRef.current[compositeKey] = attentionState;
+        }
+      }
+      const patchSession = (item: SessionItem): SessionItem => {
+        const itemKey = item.key || item.session_key;
+        if (itemKey !== resolvedKey) {
+          return item;
+        }
+        if (resolvedRoot && item.root_id && item.root_id !== resolvedRoot) {
+          return item;
+        }
+        const nextPending =
+          typeof pending === "boolean"
+            ? pending
+            : attentionState === "running" || attentionState === "waiting_input";
+        if (item.attention_state === attentionState && item.pending === nextPending) {
+          return item;
+        }
+        return {
+          ...item,
+          pending: nextPending,
+          attention_state: attentionState,
+        };
+      };
+      setSessions((prev) => {
+        let changed = false;
+        const next = prev.map((item) => {
+          const updated = patchSession(item);
+          if (updated !== item) changed = true;
+          return updated;
+        });
+        return changed ? next : prev;
+      });
+      setMultiProjectSessionGroups((prev) => {
+        let changed = false;
+        const next = prev.map((group) => {
+          if (resolvedRoot && group.rootId !== resolvedRoot) {
+            return group;
+          }
+          let groupChanged = false;
+          const nextSessions = group.sessions.map((item) => {
+            const updated = patchSession(item);
+            if (updated !== item) groupChanged = true;
+            return updated;
+          });
+          if (!groupChanged) {
+            return group;
+          }
+          changed = true;
+          return { ...group, sessions: nextSessions };
+        });
+        return changed ? next : prev;
+      });
+      setSelectedSession((prev) => {
+        if (!prev) return prev;
+        const updated = patchSession(prev);
+        return updated !== prev ? updated : prev;
+      });
+      if (compositeKey && sessionCacheRef.current[compositeKey]) {
+        const cached = sessionCacheRef.current[compositeKey];
+        sessionCacheRef.current[compositeKey] = {
+          ...(cached as any),
+          attention_state: attentionState,
+          ...(typeof pending === "boolean" ? { pending } : {}),
+        } as Session;
+      }
+      if (compositeKey && typeof pending === "boolean") {
+        setMultiProjectPendingByKey((prev) => {
+          const has = !!prev[compositeKey];
+          if (has === pending) return prev;
+          const next = { ...prev };
+          if (pending) {
+            next[compositeKey] = true;
+          } else {
+            delete next[compositeKey];
+          }
+          multiProjectPendingRef.current = next;
+          return next;
+        });
+      }
+    },
+    [rootSessionKey],
+  );
+  const ackSessionAttentionSilently = useCallback(
+    (rootID: string | null | undefined, sessionKey: string | null | undefined) => {
+      const resolvedRoot = String(rootID || "").trim();
+      const resolvedKey = String(sessionKey || "").trim();
+      if (!resolvedKey || resolvedKey.startsWith("pending-")) {
+        return;
+      }
+      applySessionAttentionUpdate(resolvedRoot, resolvedKey, "idle", false);
+      void sessionService.ackSessionAttention(resolvedRoot, resolvedKey);
+    },
+    [applySessionAttentionUpdate],
+  );
+  const reconcileFetchedSessionAttention = useCallback(
+    (rootID: string, items: SessionItem[]): SessionItem[] => {
+      const activeSessionKey =
+        selectedSessionRef.current?.key ||
+        selectedSessionRef.current?.session_key ||
+        "";
+      const activeRootId =
+        (selectedSessionRef.current?.root_id as string | undefined) ||
+        currentRootIdRef.current ||
+        "";
+      const activeMainView =
+        mainViewPreferenceByRootRef.current[activeRootId] || "session";
+      return items.map((item) => {
+        const itemRoot = item.root_id || rootID;
+        const itemKey = item.key || item.session_key;
+        const compositeKey = itemRoot && itemKey ? rootSessionKey(itemRoot, itemKey) : "";
+        const serverState = resolveSessionAttentionState(item);
+        if (
+          itemKey &&
+          shouldAutoAckSession({
+            sessionKey: itemKey,
+            rootId: itemRoot,
+            activeSessionKey,
+            activeRootId,
+            state: serverState,
+            mainView: activeMainView,
+          })
+        ) {
+          if (compositeKey) {
+            delete attentionStateByKeyRef.current[compositeKey];
+          }
+          void sessionService.ackSessionAttention(itemRoot, itemKey);
+          return { ...item, attention_state: "idle", pending: false };
+        }
+        if (compositeKey) {
+          if (serverState === "idle") {
+            delete attentionStateByKeyRef.current[compositeKey];
+          } else {
+            attentionStateByKeyRef.current[compositeKey] = serverState;
+          }
+        }
+        return item;
+      });
+    },
     [rootSessionKey],
   );
   const setMultiProjectSessionPending = useCallback(
@@ -3634,6 +3823,7 @@ export function App({ onGoHome }: AppProps) {
     async (
       rootID: string | null | undefined,
       sessionKey: string | null | undefined,
+      options?: { ack?: boolean },
     ): Promise<Session | null> => {
       const resolvedRoot = String(rootID || "");
       const resolvedKey = String(sessionKey || "");
@@ -3649,7 +3839,7 @@ export function App({ onGoHome }: AppProps) {
       const inflight = loadingSessionRef.current[cacheKey];
       const request =
         inflight ||
-        syncSession(resolvedRoot, resolvedKey).finally(() => {
+        syncSession(resolvedRoot, resolvedKey, { ack: options?.ack }).finally(() => {
           delete loadingSessionRef.current[cacheKey];
         });
       if (!inflight) {
@@ -4976,7 +5166,8 @@ export function App({ onGoHome }: AppProps) {
       return null;
     }
     const shouldApply = () => currentRootIdRef.current === rootID;
-    if (managedRootByIdRef.current[rootID]?.is_git_repo !== true) {
+    const rootMeta = managedRootByIdRef.current[rootID];
+    if (rootMeta?.is_git_repo !== true && rootMeta?.is_svn_repo !== true) {
       const fallback = {
         available: false,
         dirty_count: 0,
@@ -5191,10 +5382,13 @@ export function App({ onGoHome }: AppProps) {
           beforeTime: options?.beforeTime,
           afterTime: options?.afterTime,
         });
-        const next = [
-          ...payload.items,
-          ...payload.pinnedItems,
-        ].map((item) => toSessionItem(rootID, item)).filter((item): item is SessionItem => !!item);
+        const next = reconcileFetchedSessionAttention(
+          rootID,
+          [
+            ...payload.items,
+            ...payload.pinnedItems,
+          ].map((item) => toSessionItem(rootID, item)).filter((item): item is SessionItem => !!item),
+        );
         if (!options?.force && currentRootIdRef.current !== rootID) return;
         // Newer-session counts say nothing about unloaded older sessions.
         if (!options?.afterTime) {
@@ -5210,7 +5404,7 @@ export function App({ onGoHome }: AppProps) {
         );
       } catch {}
     },
-    [],
+    [reconcileFetchedSessionAttention],
   );
 
   const loadChildSessionsForParent = useCallback(
@@ -5286,17 +5480,19 @@ export function App({ onGoHome }: AppProps) {
         rootId: group.rootId,
         rootName: group.rootName || managedRootByIdRef.current[group.rootId]?.display_name || group.rootId,
         latestSessionTime: group.latestSessionTime,
-        sessions: applyPinnedSnapshotToSessions(
-          mergeSessionItems(
-            [],
-            [...group.items, ...group.pinnedItems]
-              .map((item) => toSessionItem(group.rootId, { ...(item as any), root_id: group.rootId }))
-              .filter((item): item is SessionItem => !!item),
-          ),
+        sessions: reconcileFetchedSessionAttention(
           group.rootId,
-          group.pinnedKeys,
-        )
-          .filter((item): item is SessionItem => !!item),
+          applyPinnedSnapshotToSessions(
+            mergeSessionItems(
+              [],
+              [...group.items, ...group.pinnedItems]
+                .map((item) => toSessionItem(group.rootId, { ...(item as any), root_id: group.rootId }))
+                .filter((item): item is SessionItem => !!item),
+            ),
+            group.rootId,
+            group.pinnedKeys,
+          ).filter((item): item is SessionItem => !!item),
+        ),
         totalCount: group.totalCount,
       }));
       setMultiProjectSessionGroups(
@@ -5306,7 +5502,7 @@ export function App({ onGoHome }: AppProps) {
     } finally {
       setMultiProjectSessionsLoading(false);
     }
-  }, [applyPendingToMultiProjectGroups, multiProjectSessionsEnabled]);
+  }, [applyPendingToMultiProjectGroups, multiProjectSessionsEnabled, reconcileFetchedSessionAttention]);
 
   const loadMoreMultiProjectSessions = useCallback(
     async (group: ProjectSessionGroup) => {
@@ -5359,7 +5555,12 @@ export function App({ onGoHome }: AppProps) {
         const rootID = String(item?.rootId || item?.root_id || "");
         const sessionKey = String(item?.sessionKey || item?.session_key || "");
         if (rootID && sessionKey) {
-          next[rootSessionKey(rootID, sessionKey)] = true;
+          const composite = rootSessionKey(rootID, sessionKey);
+          next[composite] = true;
+          const serverAttention = normalizeAttentionState(item?.attention_state);
+          if (serverAttention === "waiting_input" || serverAttention === "running") {
+            attentionStateByKeyRef.current[composite] = serverAttention;
+          }
         }
       }
       multiProjectPendingRef.current = next;
@@ -5774,6 +5975,16 @@ export function App({ onGoHome }: AppProps) {
       });
       selectedSessionByRootRef.current[targetRoot] = key;
       const cacheKey = rootSessionKey(targetRoot, key);
+      const existingAttention = resolveSessionAttentionState({
+        attention_state:
+          attentionStateByKeyRef.current[cacheKey] ??
+          (session as any)?.attention_state ??
+          sessionsRef.current.find((item) => (item.key || item.session_key) === key)?.attention_state,
+        pending: preservePending,
+      });
+      if (isUnreadAttentionState(existingAttention)) {
+        ackSessionAttentionSilently(targetRoot, key);
+      }
       const wasStale = isSessionStale(targetRoot, key);
       const hadInMemoryState =
         !!pendingBySessionRef.current[cacheKey] ||
@@ -5858,7 +6069,7 @@ export function App({ onGoHome }: AppProps) {
         return;
       }
       try {
-        const restored = await restoreActiveSession(targetRoot, key);
+        const restored = await restoreActiveSession(targetRoot, key, { ack: true });
         if (restored) {
           applySession(restored, { writeCache: false });
           loadedSessionRef.current[cacheKey] = true;
@@ -5878,6 +6089,7 @@ export function App({ onGoHome }: AppProps) {
       isSessionStale,
       resolvePendingForSession,
       restoreActiveSession,
+      ackSessionAttentionSilently,
       setDrawerOpenForRoot,
       setDrawerSessionForRoot,
       setMainViewPreferenceForRoot,
@@ -6044,6 +6256,7 @@ export function App({ onGoHome }: AppProps) {
         }).filter((group) => group.totalCount > 0 || group.sessions.length > 0),
       );
       for (const deletedKey of deletedKeys) {
+        delete attentionStateByKeyRef.current[rootSessionKey(rootID, deletedKey)];
         setMultiProjectSessionPending(rootID, deletedKey, false);
       }
 
@@ -10354,6 +10567,49 @@ export function App({ onGoHome }: AppProps) {
           }
           break;
         }
+        case "session.attention": {
+          const sessionKey =
+            typeof payload?.session_key === "string" ? payload.session_key : "";
+          const rootID =
+            typeof payload?.root_id === "string" && payload.root_id
+              ? payload.root_id
+              : resolveRootForSessionKey(sessionKey) ||
+                currentRootIdRef.current ||
+                "";
+          if (!sessionKey) {
+            break;
+          }
+          const nextState = normalizeAttentionState(payload?.attention_state);
+          const nextPending =
+            typeof payload?.pending === "boolean"
+              ? payload.pending
+              : nextState === "running" || nextState === "waiting_input";
+          const activeSessionKey =
+            selectedSessionRef.current?.key ||
+            selectedSessionRef.current?.session_key ||
+            "";
+          const activeRootId =
+            (selectedSessionRef.current?.root_id as string | undefined) ||
+            currentRootIdRef.current ||
+            "";
+          const activeMainView =
+            mainViewPreferenceByRootRef.current[activeRootId] || "session";
+          if (
+            shouldAutoAckSession({
+              sessionKey,
+              rootId: rootID,
+              activeSessionKey,
+              activeRootId,
+              state: nextState,
+              mainView: activeMainView,
+            })
+          ) {
+            ackSessionAttentionSilently(rootID, sessionKey);
+          } else {
+            applySessionAttentionUpdate(rootID, sessionKey, nextState, nextPending);
+          }
+          break;
+        }
         case "session.done": {
           const sessionKey =
             typeof payload?.session_key === "string" ? payload.session_key : "";
@@ -10370,6 +10626,34 @@ export function App({ onGoHome }: AppProps) {
             }
             setMultiProjectSessionPending(rootID, sessionKey, false);
             handleSessionStreamDone(rootID, sessionKey);
+            const activeSessionKey =
+              selectedSessionRef.current?.key ||
+              selectedSessionRef.current?.session_key ||
+              "";
+            const activeRootId =
+              (selectedSessionRef.current?.root_id as string | undefined) ||
+              currentRootIdRef.current ||
+              "";
+            const activeMainView =
+              mainViewPreferenceByRootRef.current[activeRootId] || "session";
+            const currentAttention =
+              attentionStateByKeyRef.current[rootSessionKey(rootID, sessionKey)];
+            if (
+              currentAttention !== "waiting_input" &&
+              shouldAutoAckSession({
+                sessionKey,
+                rootId: rootID,
+                activeSessionKey,
+                activeRootId,
+                state:
+                  currentAttention === "error_unread"
+                    ? "error_unread"
+                    : "done_unread",
+                mainView: activeMainView,
+              })
+            ) {
+              ackSessionAttentionSilently(rootID, sessionKey);
+            }
             const newest = sessionsRef.current[0]?.updated_at || "";
             void loadSessionsForRoot(
               rootID,
@@ -10885,6 +11169,8 @@ export function App({ onGoHome }: AppProps) {
     setSelectedPendingByKey,
     setDrawerSessionForRoot,
     setMultiProjectSessionPending,
+    applySessionAttentionUpdate,
+    ackSessionAttentionSilently,
     refreshManagedRoots,
     handleRelayWebSocketClosed,
     invalidatePluginsForRoot,
@@ -12701,7 +12987,8 @@ export function App({ onGoHome }: AppProps) {
     const rootShouldRenderGitPanel = rootGitStatusLoading || rootGitStatusAvailable;
     const rootShouldRenderGitHistoryPanel =
       rootGitHistoryLoading || (rootGitHistoryAvailable && (rootGitHistory?.items.length || 0) > 0);
-    if (managedRootByIdRef.current[root]?.is_git_repo !== true) {
+    const rootMeta = managedRootByIdRef.current[root];
+    if (rootMeta?.is_git_repo !== true && rootMeta?.is_svn_repo !== true) {
       return (
         <div style={{ padding: "8px 4px", fontSize: "12px", color: "var(--text-secondary)" }}>
           {t("git.notRepository")}
@@ -12809,6 +13096,7 @@ export function App({ onGoHome }: AppProps) {
         {rootShouldRenderGitHistoryPanel ? (
           <GitHistoryPanel
             rootId={root}
+            vcsKind={rootGitHistory?.vcs_kind || rootGitStatus?.vcs_kind || rootMeta?.vcs_kind}
             items={rootGitHistory?.items || []}
             loading={rootGitHistoryLoading}
             loadingMore={gitHistoryLoadingMore}
@@ -14603,6 +14891,9 @@ export function App({ onGoHome }: AppProps) {
         loading={multiProjectSessionsLoading}
         emptyText={t("externalImport.empty")}
         syncingSessionKeys={syncingSessionKeys}
+        inboxOnly={sessionInboxOnly}
+        inboxCount={countInboxSessionsInGroups(multiProjectSessionGroups)}
+        onInboxOnlyToggle={() => setSessionInboxOnly((prev) => !prev)}
         onSearchToggle={() => {
           setSessionSearchOpen(true);
           setSessionSearchResultsMode(false);
@@ -14648,6 +14939,9 @@ export function App({ onGoHome }: AppProps) {
         searchQuery={sessionSearchQuery}
         searchLoading={sessionSearchLoading}
         syncingSessionKeys={syncingSessionKeys}
+        inboxOnly={sessionInboxOnly}
+        inboxCount={countInboxSessions(sessions)}
+        onInboxOnlyToggle={() => setSessionInboxOnly((prev) => !prev)}
         emptyText={
           sessionSearchResultsMode
             ? t("externalImport.noSearchMatch")

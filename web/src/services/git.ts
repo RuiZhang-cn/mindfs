@@ -2,7 +2,24 @@ import { appURL } from "./base";
 import { protectedJSON } from "./api";
 import { getCachedGitDiff, setCachedGitDiff, type CachedGitDiffPayload } from "./file";
 
-export type GitStatusCode = "M" | "A" | "D" | "R" | "??";
+// "?" (unversioned), "!" (missing) and "U" (conflicted) are SVN-only codes.
+export type GitStatusCode = "M" | "A" | "D" | "R" | "??" | "?" | "!" | "U";
+
+export type VcsKind = "git" | "svn";
+
+export function normalizeVcsKind(value: unknown): VcsKind | undefined {
+  return value === "git" || value === "svn" ? value : undefined;
+}
+
+const SVN_REVISION_PATTERN = /^r\d+$/;
+
+/** True when a history payload/items come from an SVN working copy. */
+export function isSvnHistory(vcsKind: VcsKind | undefined, items: Array<{ hash: string }>): boolean {
+  if (vcsKind) {
+    return vcsKind === "svn";
+  }
+  return items.length > 0 && items.every((item) => SVN_REVISION_PATTERN.test(item.hash));
+}
 
 export type GitStatusItem = {
   path: string;
@@ -17,6 +34,7 @@ export type GitStatusItem = {
 
 export type GitStatusPayload = {
   available: boolean;
+  vcs_kind?: VcsKind;
   branch?: string;
   dirty_count: number;
   items: GitStatusItem[];
@@ -30,6 +48,7 @@ export type GitDiffPayload = CachedGitDiffPayload & {
   additions: number;
   deletions: number;
   content: string;
+  vcs_kind?: VcsKind;
   commit?: string;
   base_head?: string;
   target_head?: string;
@@ -45,6 +64,7 @@ export type GitHistoryItem = {
 
 export type GitHistoryPayload = {
   available: boolean;
+  vcs_kind?: VcsKind;
   items: GitHistoryItem[];
   has_more: boolean;
   commit_missing?: boolean;
@@ -53,7 +73,33 @@ export type GitHistoryPayload = {
 
 export type GitCommitFilesPayload = {
   commit: string;
+  vcs_kind?: VcsKind;
   items: GitStatusItem[];
+};
+
+export type SvnBackupFile = {
+  path: string;
+  status: string;
+  size: number;
+};
+
+export type SvnBackupResult = {
+  vcs_kind: "svn";
+  path: string;
+  name: string;
+  branch?: string;
+  created_at: string;
+  file_count: number;
+  total_bytes: number;
+  files: SvnBackupFile[];
+  skipped?: Array<{ path: string; reason: string; size?: number }>;
+};
+
+export type SvnBackupListItem = {
+  name: string;
+  path: string;
+  size: number;
+  created_at: string;
 };
 
 export type GitBranchItem = {
@@ -85,6 +131,7 @@ export type GitActionPayload = {
 function normalizeGitStatusPayload(payload: any): GitStatusPayload {
   return {
     available: payload?.available === true,
+    vcs_kind: normalizeVcsKind(payload?.vcs_kind),
     branch: typeof payload?.branch === "string" ? payload.branch : undefined,
     dirty_count: Number(payload?.dirty_count) || 0,
     items: Array.isArray(payload?.items) ? payload.items as GitStatusItem[] : [],
@@ -117,6 +164,7 @@ type GitHistoryCacheEntry = {
   items: GitHistoryItem[];
   hasMore: boolean;
   remoteHead?: string;
+  vcsKind?: VcsKind;
 };
 
 const gitHistoryListCache = new Map<string, GitHistoryCacheEntry>();
@@ -179,6 +227,7 @@ function getHistoryCacheEntry(rootId: string): GitHistoryCacheEntry | null {
       items: persisted.items.filter((item) => !!item?.hash),
       hasMore: persisted.hasMore === true,
       remoteHead: typeof persisted.remoteHead === "string" ? persisted.remoteHead : undefined,
+      vcsKind: normalizeVcsKind(persisted.vcsKind),
     };
     normalized.items = applyRemoteHead(normalized.items, normalized.remoteHead);
     gitHistoryListCache.set(rootId, normalized);
@@ -195,6 +244,7 @@ function setHistoryCacheEntry(rootId: string, entry: GitHistoryCacheEntry): void
 function normalizeGitHistoryPayload(payload: any): GitHistoryPayload {
   return {
     available: payload?.available === true,
+    vcs_kind: normalizeVcsKind(payload?.vcs_kind),
     items: Array.isArray(payload?.items)
       ? payload.items
           .map((item: any) => ({
@@ -243,6 +293,7 @@ export function getCachedGitHistory(rootId: string): GitHistoryPayload | null {
   }
   return {
     available: true,
+    vcs_kind: cached.vcsKind,
     items: cached.items.slice(),
     has_more: cached.hasMore,
     remote_head: cached.remoteHead,
@@ -256,6 +307,7 @@ export function getCachedGitHistoryHead(rootId: string, limit = DEFAULT_HISTORY_
   }
   return {
     available: true,
+    vcs_kind: cached.vcsKind,
     items: cached.items.slice(0, limit),
     has_more: cached.items.length > limit || cached.hasMore,
     remote_head: cached.remoteHead,
@@ -301,6 +353,7 @@ export async function fetchGitHistory(
   if (!options?.force && !beforeCommit && !afterCommit && cached) {
     return {
       available: true,
+      vcs_kind: cached.vcsKind,
       items: cached.items.slice(0, limit),
       has_more: cached.items.length > limit || cached.hasMore,
       remote_head: cached.remoteHead,
@@ -311,7 +364,7 @@ export async function fetchGitHistory(
     if (index >= 0) {
       const cachedPage = cached.items.slice(index + 1, index + 1 + limit);
       if (cachedPage.length > 0 || !cached.hasMore) {
-        return { available: true, items: cachedPage, has_more: cached.hasMore, remote_head: cached.remoteHead };
+        return { available: true, vcs_kind: cached.vcsKind, items: cachedPage, has_more: cached.hasMore, remote_head: cached.remoteHead };
       }
     }
   }
@@ -347,6 +400,7 @@ export async function fetchGitHistory(
         items: applyRemoteHead(normalized.items.slice(), remoteHead),
         hasMore: normalized.has_more,
         remoteHead,
+        vcsKind: normalized.vcs_kind,
       });
     } else if (beforeCommit) {
       const remoteHead = normalized.remote_head || existing?.remoteHead;
@@ -354,6 +408,7 @@ export async function fetchGitHistory(
         items: applyRemoteHead(mergeHistoryItems(existing?.items || [], normalized.items), remoteHead),
         hasMore: normalized.has_more,
         remoteHead,
+        vcsKind: normalized.vcs_kind || existing?.vcsKind,
       });
     } else if (afterCommit) {
       // afterCommit is a change probe. A reset/rebase can leave afterCommit as an
@@ -389,8 +444,9 @@ export async function fetchGitCommitFiles(rootId: string, commit: string): Promi
   const promise = protectedJSON<any>(
     appURL("/api/git/commit/files", new URLSearchParams({ root: rootId, commit })),
   ).then((payload) => {
-    const normalized = {
+    const normalized: GitCommitFilesPayload = {
       commit: typeof payload?.commit === "string" ? payload.commit : commit,
+      vcs_kind: normalizeVcsKind(payload?.vcs_kind),
       items: Array.isArray(payload?.items) ? payload.items as GitStatusItem[] : [],
     };
     gitCommitFilesCache.set(key, normalized);
@@ -517,6 +573,30 @@ export async function createGitWorktree(input: {
   });
 }
 
+export async function createSvnBackup(rootId: string): Promise<SvnBackupResult> {
+  const payload = await protectedJSON<any>(appURL("/api/git/svn-backup"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ root: rootId }),
+  });
+  return {
+    vcs_kind: "svn",
+    path: typeof payload?.path === "string" ? payload.path : "",
+    name: typeof payload?.name === "string" ? payload.name : "",
+    branch: typeof payload?.branch === "string" ? payload.branch : undefined,
+    created_at: typeof payload?.created_at === "string" ? payload.created_at : "",
+    file_count: Number(payload?.file_count) || 0,
+    total_bytes: Number(payload?.total_bytes) || 0,
+    files: Array.isArray(payload?.files) ? payload.files as SvnBackupFile[] : [],
+    skipped: Array.isArray(payload?.skipped) ? payload.skipped : [],
+  };
+}
+
+export async function fetchSvnBackups(rootId: string): Promise<SvnBackupListItem[]> {
+  const payload = await protectedJSON<any>(appURL("/api/git/svn-backups", new URLSearchParams({ root: rootId })));
+  return Array.isArray(payload?.items) ? payload.items as SvnBackupListItem[] : [];
+}
+
 export async function removeGitWorktree(rootId: string): Promise<any> {
   return protectedJSON<any>(appURL("/api/git/worktrees"), {
     method: "DELETE",
@@ -564,6 +644,7 @@ export async function fetchGitDiff(
     additions: Number(payload?.additions) || 0,
     deletions: Number(payload?.deletions) || 0,
     content: typeof payload?.content === "string" ? payload.content : "",
+    vcs_kind: normalizeVcsKind(payload?.vcs_kind),
     file_meta: Array.isArray(payload?.file_meta) ? payload.file_meta : [],
     source: "worktree" as const,
   };
@@ -604,6 +685,7 @@ export async function fetchGitCommitDiff(
       additions: Number(payload?.additions) || Number(item.additions) || 0,
       deletions: Number(payload?.deletions) || Number(item.deletions) || 0,
       content: typeof payload?.content === "string" ? payload.content : "",
+      vcs_kind: normalizeVcsKind(payload?.vcs_kind),
       file_meta: Array.isArray(payload?.file_meta) ? payload.file_meta : [],
       commit,
       source: "commit" as const,
@@ -643,6 +725,7 @@ export async function fetchGitRelatedFileDiff(
     additions: Number(payload?.additions) || 0,
     deletions: Number(payload?.deletions) || 0,
     content: typeof payload?.content === "string" ? payload.content : "",
+    vcs_kind: normalizeVcsKind(payload?.vcs_kind),
     file_meta: Array.isArray(payload?.file_meta) ? payload.file_meta : [],
     base_head: typeof payload?.base_head === "string" ? payload.base_head : head,
     target_head: typeof payload?.target_head === "string" ? payload.target_head : undefined,

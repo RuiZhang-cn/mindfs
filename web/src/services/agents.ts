@@ -213,11 +213,33 @@ export async function fetchAgentCatalog(force = false): Promise<AgentStatus[]> {
   return data.agents;
 }
 
+export type AgentSmokeResult = {
+  ok: boolean;
+  agent: string;
+  version: string;
+  latency_ms: number;
+  model_count: number;
+  recycled_idle_count: number;
+  active_kept_count: number;
+  error: string;
+  stage?: string;
+  results?: AgentSmokeResult[];
+};
+
 export async function restartAgent(agent: string): Promise<{ restarting: boolean; agent: string }> {
   return protectedJSON<{ restarting: boolean; agent: string }>(appPath("/api/agents/restart"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ agent }),
+  });
+}
+
+export async function smokeAgent(agent?: string): Promise<AgentSmokeResult> {
+  const target = String(agent || "").trim();
+  return protectedJSON<AgentSmokeResult>(appPath("/api/agents/smoke"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(target ? { agent: target } : {}),
   });
 }
 

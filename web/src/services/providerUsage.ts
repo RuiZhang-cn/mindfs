@@ -1,5 +1,6 @@
-import { appPath } from "./base";
+import { appPath, isRelayNodePage } from "./base";
 import { e2eeService } from "./e2ee";
+import { isBrowserRuntime, isNativeShellRuntime } from "./runtime";
 
 /** Token counters as reported by the agent, mirroring llmstat.Tokens. */
 export type UsageTokens = {
@@ -298,6 +299,74 @@ export type CompactionModelAdvice = {
 
 export type CompactionAdvice = { from: number; to: number; models: CompactionModelAdvice[] };
 
+export type ModelHealthStatus = "healthy" | "degraded" | "failing" | "quota_low";
+
+export type ModelHealthEntry = {
+  provider: string;
+  model?: string;
+  key: string;
+  status: ModelHealthStatus;
+  requests: number;
+  errors: number;
+  timeouts: number;
+  error_rate: number;
+  timeout_rate: number;
+  consecutive_failures: number;
+  remaining_pct?: number;
+  quota_low?: boolean;
+  quota_window?: string;
+  last_error?: string;
+  last_seen_at?: number;
+};
+
+export type QuotaHealthEntry = {
+  provider: string;
+  group?: string;
+  label?: string;
+  models?: string;
+  status: "healthy" | "quota_low";
+  quota_low: boolean;
+  remaining_pct: number;
+  window?: string;
+  captured_at: number;
+  resets_at_ms?: number;
+};
+
+export type ModelHealthResponse = {
+  window_hours: number;
+  from: number;
+  to: number;
+  generated_at: number;
+  providers: Record<string, ModelHealthEntry>;
+  models: Record<string, ModelHealthEntry>;
+  quotas: Record<string, QuotaHealthEntry>;
+  quota_groups: QuotaHealthEntry[];
+};
+
+export type ModelHealthBadge = {
+  severity: "warning" | "danger";
+  kind: "failing" | "degraded" | "quota_low";
+  errorRate?: number;
+  timeoutRate?: number;
+  requests?: number;
+  errors?: number;
+  timeouts?: number;
+  consecutiveFailures?: number;
+  remainingPct?: number;
+  quotaWindow?: string;
+  quotaLow?: boolean;
+  lastError?: string;
+  sourceKey: string;
+};
+
+export type CompactionApplyResult = {
+  ok: boolean;
+  model: string;
+  threshold: string;
+  previous?: string;
+  backed_up: boolean;
+};
+
 const WINDOW_HOURS: Record<UsageWindow, number> = { "24h": 24, "7d": 168, "30d": 720 };
 
 function timezoneName(): string {
@@ -429,6 +498,224 @@ export async function refreshClaudeQuota(): Promise<{ started: boolean; in_progr
 
 export async function refreshUsage(): Promise<UsageRefreshResult> {
   return e2eeService.protectedJSON<UsageRefreshResult>(appPath("/api/llm-usage/refresh"), { method: "POST" });
+}
+
+const MODEL_HEALTH_CACHE_TTL_MS = 60_000;
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
+
+let modelHealthCache: { scope: string; data: ModelHealthResponse; fetchedAt: number } | null = null;
+let modelHealthInFlight: { scope: string; promise: Promise<ModelHealthResponse | null> } | null = null;
+
+export function getCachedModelHealth(): ModelHealthResponse | null {
+  const scope = appPath("/");
+  if (modelHealthCache && modelHealthCache.scope === scope && Date.now() - modelHealthCache.fetchedAt < MODEL_HEALTH_CACHE_TTL_MS) {
+    return modelHealthCache.data;
+  }
+  return null;
+}
+
+export async function fetchModelHealth(force = false): Promise<ModelHealthResponse | null> {
+  const scope = appPath("/");
+  const now = Date.now();
+  if (!force && modelHealthCache && modelHealthCache.scope === scope && now - modelHealthCache.fetchedAt < MODEL_HEALTH_CACHE_TTL_MS) {
+    return modelHealthCache.data;
+  }
+  if (!force && modelHealthInFlight && modelHealthInFlight.scope === scope) {
+    return modelHealthInFlight.promise;
+  }
+  const promise = e2eeService
+    .protectedJSON<ModelHealthResponse>(appPath("/api/llm-usage/model-health"))
+    .then((data) => {
+      modelHealthCache = { scope, data, fetchedAt: Date.now() };
+      return data;
+    })
+    .catch(() => (modelHealthCache && modelHealthCache.scope === scope ? modelHealthCache.data : null))
+    .finally(() => {
+      if (modelHealthInFlight?.promise === promise) {
+        modelHealthInFlight = null;
+      }
+    });
+  modelHealthInFlight = { scope, promise };
+  return promise;
+}
+
+function findMapValueInsensitive<T>(record: Record<string, T> | undefined, key: string): T | undefined {
+  if (!record || !key) return undefined;
+  if (Object.prototype.hasOwnProperty.call(record, key)) return record[key];
+  const lower = key.toLowerCase();
+  for (const [k, v] of Object.entries(record)) {
+    if (k.toLowerCase() === lower) return v;
+  }
+  return undefined;
+}
+
+function healthSeverityRank(entry: ModelHealthEntry | undefined): number {
+  if (!entry) return 0;
+  if (entry.status === "failing") return 3;
+  if (entry.status === "degraded") return 2;
+  if (entry.status === "quota_low" || entry.quota_low) return 1;
+  return 0;
+}
+
+function matchAgyQuotaGroup(health: ModelHealthResponse, modelPart: string): QuotaHealthEntry | undefined {
+  const lower = modelPart.toLowerCase();
+  const groups = (health.quota_groups || []).filter((g) => g.provider.toLowerCase() === "antigravity");
+  if (lower.includes("gemini")) {
+    const g = groups.find((item) => item.group === "gemini");
+    if (g) return g;
+  }
+  if (lower.includes("claude") || lower.includes("gpt") || lower.includes("sonnet") || lower.includes("opus")) {
+    const g = groups.find((item) => item.group === "claude_gpt");
+    if (g) return g;
+  }
+  return findMapValueInsensitive(health.quotas, "antigravity");
+}
+
+export function inferProviderFromLabel(health: ModelHealthResponse | null, label: string): string | undefined {
+  if (!health || !label) return undefined;
+  const lower = label.toLowerCase();
+  const names = new Set<string>([
+    ...Object.keys(health.providers || {}),
+    ...Object.keys(health.quotas || {}),
+  ]);
+  let best = "";
+  for (const name of names) {
+    const trimmed = name.trim();
+    if (!trimmed || trimmed.toLowerCase() === "codex") continue;
+    if (lower.includes(trimmed.toLowerCase()) && trimmed.length > best.length) {
+      best = trimmed;
+    }
+  }
+  return best || undefined;
+}
+
+export function resolveModelHealthBadge(
+  health: ModelHealthResponse | null,
+  option: string,
+  providerHint?: string,
+): ModelHealthBadge | null {
+  if (!health) return null;
+  const raw = String(option || "").trim();
+  if (!raw) return null;
+  const lowerRaw = raw.toLowerCase();
+  if (lowerRaw === "codex" || lowerRaw.startsWith("codex/")) return null;
+
+  let providerPart = "";
+  let modelPart = raw;
+  const slashIdx = raw.indexOf("/");
+  if (slashIdx > 0) {
+    providerPart = raw.slice(0, slashIdx).trim();
+    modelPart = raw.slice(slashIdx + 1).trim();
+  } else if (providerHint && providerHint.trim()) {
+    providerPart = providerHint.trim();
+  }
+
+  let errorEntry: ModelHealthEntry | undefined;
+  let quotaEntry: QuotaHealthEntry | undefined;
+
+  if (providerPart) {
+    const modelEntry = findMapValueInsensitive(health.models, `${providerPart}/${modelPart}`);
+    const providerEntry = findMapValueInsensitive(health.providers, providerPart);
+    if (modelEntry && (modelEntry.status === "failing" || modelEntry.status === "degraded")) {
+      errorEntry = modelEntry;
+    } else if (providerEntry && (providerEntry.status === "failing" || providerEntry.status === "degraded")) {
+      errorEntry = providerEntry;
+    }
+    if (providerPart.toLowerCase() === "antigravity") {
+      quotaEntry = matchAgyQuotaGroup(health, modelPart);
+    } else {
+      quotaEntry = findMapValueInsensitive(health.quotas, providerPart);
+    }
+  } else {
+    const directProvider = findMapValueInsensitive(health.providers, raw);
+    if (directProvider && (directProvider.status === "failing" || directProvider.status === "degraded")) {
+      errorEntry = directProvider;
+    }
+    quotaEntry = findMapValueInsensitive(health.quotas, raw);
+    for (const entry of Object.values(health.models || {})) {
+      if (entry.provider.toLowerCase() === "codex") continue;
+      if ((entry.model || "").toLowerCase() === lowerRaw || entry.key.toLowerCase() === lowerRaw) {
+        if (healthSeverityRank(entry) > healthSeverityRank(errorEntry)) {
+          if (entry.status === "failing" || entry.status === "degraded") {
+            errorEntry = entry;
+          }
+        }
+      }
+    }
+  }
+
+  const hasError = !!errorEntry && (errorEntry.status === "failing" || errorEntry.status === "degraded");
+  const hasLowQuota = !!quotaEntry && quotaEntry.quota_low;
+  if (!hasError && !hasLowQuota) {
+    return null;
+  }
+
+  let kind: ModelHealthBadge["kind"];
+  let severity: ModelHealthBadge["severity"];
+  if (hasError && errorEntry!.status === "failing") {
+    kind = "failing";
+    severity = "danger";
+  } else if (hasLowQuota && quotaEntry!.remaining_pct <= 5) {
+    kind = "quota_low";
+    severity = "danger";
+  } else if (hasError) {
+    kind = "degraded";
+    severity = "warning";
+  } else {
+    kind = "quota_low";
+    severity = "warning";
+  }
+
+  return {
+    severity,
+    kind,
+    errorRate: hasError ? errorEntry!.error_rate : undefined,
+    timeoutRate: hasError ? errorEntry!.timeout_rate : undefined,
+    requests: hasError ? errorEntry!.requests : undefined,
+    errors: hasError ? errorEntry!.errors : undefined,
+    timeouts: hasError ? errorEntry!.timeouts : undefined,
+    consecutiveFailures: hasError ? errorEntry!.consecutive_failures : undefined,
+    remainingPct: hasLowQuota ? quotaEntry!.remaining_pct : undefined,
+    quotaWindow: hasLowQuota ? quotaEntry!.window : undefined,
+    quotaLow: hasLowQuota || undefined,
+    lastError: hasError ? errorEntry!.last_error : undefined,
+    sourceKey: (hasError ? errorEntry!.key : quotaEntry!.provider) || raw,
+  };
+}
+
+export function isLocalDesktopLoopback(): boolean {
+  if (!isBrowserRuntime() || isNativeShellRuntime() || isRelayNodePage()) {
+    return false;
+  }
+  return LOOPBACK_HOSTS.has(window.location.hostname.toLowerCase());
+}
+
+export async function applyCompactionThreshold(
+  model: string,
+  threshold: string,
+  retried = false,
+): Promise<CompactionApplyResult> {
+  const requestURL = appPath("/api/llm-usage/compaction/apply");
+  const headers = e2eeService.isRequired()
+    ? await e2eeService.fileProofHeaders("POST", requestURL, { "Content-Type": "application/json" })
+    : new Headers({ "Content-Type": "application/json" });
+  const response = await fetch(requestURL, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ model, threshold }),
+  });
+  if (response.status === 401 && e2eeService.isRequired() && !retried) {
+    const payload = (await response.json().catch(() => ({}))) as { error?: string };
+    if (e2eeService.handleServerError(String(payload.error || ""))) {
+      return applyCompactionThreshold(model, threshold, true);
+    }
+    throw new Error(payload.error || `request failed: ${response.status}`);
+  }
+  if (!response.ok) {
+    const payload = (await response.json().catch(() => ({}))) as { error?: string; message?: string };
+    throw new Error(String(payload.message || payload.error || `request failed: ${response.status}`));
+  }
+  return response.json() as Promise<CompactionApplyResult>;
 }
 
 export type UsageSortKey = "fastest" | "cheapest" | "stable" | "cache" | "cost" | "requests";
