@@ -2,10 +2,12 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { useI18n } from "../i18n";
 import {
   fetchAgyQuota,
+  fetchCCRemoteQuota,
   fetchClaudeQuota,
   fetchCompactionAdvice,
   fetchUsageMeta,
   fetchUsageOverview,
+  refreshCCRemoteQuota,
   type AgyQuotaResponse,
   type ClaudeQuotaResponse,
   type CompactionModelAdvice,
@@ -118,6 +120,8 @@ export function ProviderUsagePage() {
   const [agyQuotaError, setAgyQuotaError] = useState("");
   const [claudeQuota, setClaudeQuota] = useState<ClaudeQuotaResponse | null>(null);
   const [claudeQuotaError, setClaudeQuotaError] = useState("");
+  const [ccRemoteQuota, setCCRemoteQuota] = useState<ClaudeQuotaResponse | null>(null);
+  const [ccRemoteQuotaError, setCCRemoteQuotaError] = useState("");
   const [requests, setRequests] = useState<UsageRequest[]>([]);
   const [cursor, setCursor] = useState("");
   const [status, setStatus] = useState<UsageStatusFilter>("");
@@ -160,6 +164,15 @@ export function ProviderUsagePage() {
     }
   }, [range]);
 
+  const loadCCRemoteQuota = useCallback(async () => {
+    setCCRemoteQuotaError("");
+    try {
+      setCCRemoteQuota(await fetchCCRemoteQuota({ window: range }));
+    } catch (err) {
+      setCCRemoteQuotaError(err instanceof Error ? err.message : String(err));
+    }
+  }, [range]);
+
   const loadOverview = useCallback(async () => {
     setLoading(true);
     setError("");
@@ -197,7 +210,8 @@ export function ProviderUsagePage() {
     void loadAdvice();
     void loadAgyQuota();
     void loadClaudeQuota();
-  }, [loadOverview, loadAdvice, loadAgyQuota, loadClaudeQuota]);
+    void loadCCRemoteQuota();
+  }, [loadOverview, loadAdvice, loadAgyQuota, loadClaudeQuota, loadCCRemoteQuota]);
 
   useEffect(() => {
     setCursor("");
@@ -216,12 +230,13 @@ export function ProviderUsagePage() {
       await loadAdvice();
       await loadAgyQuota();
       await loadClaudeQuota();
+      await loadCCRemoteQuota();
       await loadRequests({ append: false, nextStatus: status });
       setRefreshToken((v) => v + 1);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
-  }, [loadAdvice, loadAgyQuota, loadClaudeQuota, loadOverview, loadRequests, status, t]);
+  }, [loadAdvice, loadAgyQuota, loadCCRemoteQuota, loadClaudeQuota, loadOverview, loadRequests, status, t]);
 
   const sortedProviders = useMemo(
     () => (overview ? sortProviderGroups(overview.by_provider, sortKey) : []),
@@ -354,6 +369,13 @@ export function ProviderUsagePage() {
 
           <AgyQuotaSection quota={agyQuota} error={agyQuotaError} onReload={loadAgyQuota} />
           <ClaudeQuotaSection quota={claudeQuota} error={claudeQuotaError} onReload={loadClaudeQuota} />
+          <ClaudeQuotaSection
+            title={t("usage.ccRemote.title")}
+            quota={ccRemoteQuota}
+            error={ccRemoteQuotaError}
+            onReload={loadCCRemoteQuota}
+            onRefresh={refreshCCRemoteQuota}
+          />
 
           <section style={{ ...CARD, marginBottom: 16 }}>
             <div style={{ ...ROW, marginBottom: 8 }}>

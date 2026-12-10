@@ -56,10 +56,14 @@ export function ClaudeQuotaSection({
   quota,
   error,
   onReload,
+  title,
+  onRefresh,
 }: {
   quota: ClaudeQuotaResponse | null;
   error?: string;
   onReload: () => Promise<void>;
+  title?: string;
+  onRefresh?: () => Promise<unknown>;
 }) {
   const { t, formatDateTime } = useI18n();
   const [refreshError, setRefreshError] = useState("");
@@ -81,7 +85,7 @@ export function ClaudeQuotaSection({
     setRefreshError("");
     setTriggering(true);
     try {
-      await refreshClaudeQuota();
+      await (onRefresh ? onRefresh() : refreshClaudeQuota());
       await onReload();
     } catch (err) {
       setTriggering(false);
@@ -115,7 +119,7 @@ export function ClaudeQuotaSection({
     <section style={{ ...CARD, marginBottom: 16 }}>
       <div style={{ ...ROW, marginBottom: 10 }}>
         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-          <h2 style={{ fontSize: 16, margin: 0 }}>{t("usage.claude.title")}</h2>
+          <h2 style={{ fontSize: 16, margin: 0 }}>{title || t("usage.claude.title")}</h2>
           {quota?.plan ? (
             <span
               style={{

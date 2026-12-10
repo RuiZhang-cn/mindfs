@@ -142,6 +142,19 @@ CREATE TABLE IF NOT EXISTS claude_quota_snapshots (
 	tier TEXT NOT NULL DEFAULT ''
 );`
 
+// ccRemoteQuotaTableSchema stores periodic cc-remote Claude subscription usage
+// snapshots separately from cclaude so legacy cclaude purges never touch it.
+const ccRemoteQuotaTableSchema = `
+CREATE TABLE IF NOT EXISTS cc_remote_quota_snapshots (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	ts_ms INTEGER NOT NULL,
+	window_key TEXT NOT NULL,
+	utilization REAL NOT NULL DEFAULT 0,
+	resets_at_ms INTEGER NOT NULL DEFAULT 0,
+	plan TEXT NOT NULL DEFAULT '',
+	tier TEXT NOT NULL DEFAULT ''
+);`
+
 // schemaVersion is stored in PRAGMA user_version. Version 1 added
 // llm_compactions; version 2 added agent/agent_session_id columns and
 // agy_quota_snapshots, triggering a one-time rescan to populate session ids.
@@ -154,6 +167,7 @@ var indexStatements = []string{
 	`CREATE INDEX IF NOT EXISTS llm_compactions_ts ON llm_compactions(ts_ms)`,
 	`CREATE INDEX IF NOT EXISTS agy_quota_snapshots_ts ON agy_quota_snapshots(ts_ms, group_key)`,
 	`CREATE INDEX IF NOT EXISTS claude_quota_snapshots_ts ON claude_quota_snapshots(ts_ms)`,
+	`CREATE INDEX IF NOT EXISTS cc_remote_quota_snapshots_ts ON cc_remote_quota_snapshots(ts_ms)`,
 }
 
 const insertRequestSQL = `
@@ -200,6 +214,13 @@ type Store struct {
 	claudeQuotaLastErr     string
 	claudeQuotaLastAttempt int64
 	claudeQuotaRunner      func(context.Context) (ClaudeQuotaCapture, error)
+
+	// cc-remote subscription capture also shares quotaMu.
+	ccRemoteQuotaBin         string
+	ccRemoteQuotaRunning     bool
+	ccRemoteQuotaLastErr     string
+	ccRemoteQuotaLastAttempt int64
+	ccRemoteQuotaRunner      func(context.Context) (ClaudeQuotaCapture, error)
 
 	// cclaude request sync also shares quotaMu.
 	claudeSessionsScript      string
@@ -360,7 +381,7 @@ func Open(dbFile, sessionsDir string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	for _, schema := range []string{requestTableSchema, cursorTableSchema, compactionTableSchema, agyQuotaTableSchema, claudeQuotaTableSchema} {
+	for _, schema := range []string{requestTableSchema, cursorTableSchema, compactionTableSchema, agyQuotaTableSchema, claudeQuotaTableSchema, ccRemoteQuotaTableSchema} {
 		if _, err := db.Exec(schema); err != nil {
 			db.Close()
 			return nil, err
@@ -448,6 +469,7 @@ func OpenDefault() (*Store, error) {
 	store.SetAgyQuotaScript(DefaultAgyQuotaScript())
 	store.SetClaudeQuotaScript(DefaultClaudeQuotaScript())
 	store.SetClaudeSessionsScript(DefaultClaudeSessionsScript())
+	store.SetCCRemoteQuotaCommand(DefaultCCRemoteQuotaCommand())
 	store.pricesFile = providerPricesPath()
 	store.metaFile = providerMetaOverridePath()
 	return store, nil
@@ -490,6 +512,7 @@ func (s *Store) Start(ctx context.Context, interval time.Duration) {
 		}
 		// Antigravity quota is captured only on demand (POST /agy-quota/refresh).
 		refreshClaude()
+		s.maybeAutoRefreshCCRemoteQuota(ctx)
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
@@ -501,6 +524,7 @@ func (s *Store) Start(ctx context.Context, interval time.Duration) {
 					logf("ingest.error err=%v", err)
 				}
 				refreshClaude()
+				s.maybeAutoRefreshCCRemoteQuota(ctx)
 			}
 		}
 	}()
@@ -695,7 +719,7 @@ func (s *Store) Reset(ctx context.Context) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	for _, stmt := range []string{`DELETE FROM llm_requests`, `DELETE FROM llm_compactions`, `DELETE FROM llm_ingest_files`, `DELETE FROM agy_quota_snapshots`, `DELETE FROM claude_quota_snapshots`} {
+	for _, stmt := range []string{`DELETE FROM llm_requests`, `DELETE FROM llm_compactions`, `DELETE FROM llm_ingest_files`, `DELETE FROM agy_quota_snapshots`, `DELETE FROM claude_quota_snapshots`, `DELETE FROM cc_remote_quota_snapshots`} {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {
 			return err
 		}
@@ -716,6 +740,9 @@ func (s *Store) prune(ctx context.Context) (int64, error) {
 		return 0, err
 	}
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM claude_quota_snapshots WHERE ts_ms < ?`, cutoff); err != nil {
+		return 0, err
+	}
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM cc_remote_quota_snapshots WHERE ts_ms < ?`, cutoff); err != nil {
 		return 0, err
 	}
 	return res.RowsAffected()

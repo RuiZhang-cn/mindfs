@@ -279,6 +279,44 @@ func (h *HTTPHandler) handleLLMUsageClaudeQuotaRefresh(w http.ResponseWriter, r 
 	})
 }
 
+// handleLLMUsageCCRemoteQuota serves cached cc-remote Claude subscription usage snapshots.
+func (h *HTTPHandler) handleLLMUsageCCRemoteQuota(w http.ResponseWriter, r *http.Request) {
+	store := h.llmUsageStore()
+	if store == nil {
+		respondError(w, http.StatusServiceUnavailable, errServiceUnavailable("llm usage store unavailable"))
+		return
+	}
+	filter, err := parseLLMUsageFilter(r)
+	if err != nil {
+		respondLLMUsageError(w, err)
+		return
+	}
+	resp, err := store.CCRemoteQuota(r.Context(), filter)
+	if err != nil {
+		respondLLMUsageError(w, err)
+		return
+	}
+	respondJSON(w, http.StatusOK, resp)
+}
+
+// handleLLMUsageCCRemoteQuotaRefresh starts an asynchronous cc-remote quota capture.
+func (h *HTTPHandler) handleLLMUsageCCRemoteQuotaRefresh(w http.ResponseWriter, r *http.Request) {
+	store := h.llmUsageStore()
+	if store == nil {
+		respondError(w, http.StatusServiceUnavailable, errServiceUnavailable("llm usage store unavailable"))
+		return
+	}
+	started, available := store.TryRefreshCCRemoteQuota()
+	if !available {
+		respondError(w, http.StatusServiceUnavailable, errServiceUnavailable("cc-remote quota capture unavailable"))
+		return
+	}
+	respondJSON(w, http.StatusAccepted, map[string]any{
+		"started":     started,
+		"in_progress": true,
+	})
+}
+
 // handleLLMUsageRequests pages the raw request records.
 func (h *HTTPHandler) handleLLMUsageRequests(w http.ResponseWriter, r *http.Request) {
 	store := h.llmUsageStore()

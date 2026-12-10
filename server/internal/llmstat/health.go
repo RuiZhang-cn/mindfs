@@ -241,6 +241,14 @@ ORDER BY ts_ms DESC, id DESC`, from.UnixMilli(), now.UnixMilli())
 		mergeProviderQuotaHealth(resp.Providers, providerCClaude, q)
 	}
 
+	if q, ok, err := s.latestCCRemoteQuotaHealth(ctx); err != nil {
+		return ModelHealthResponse{}, err
+	} else if ok {
+		resp.Quotas[providerCCRemote] = q
+		resp.QuotaGroups = append(resp.QuotaGroups, q)
+		mergeProviderQuotaHealth(resp.Providers, providerCCRemote, q)
+	}
+
 	agyGroups, agyOverall, ok, err := s.latestAgyQuotaHealth(ctx)
 	if err != nil {
 		return ModelHealthResponse{}, err
@@ -281,8 +289,20 @@ func mergeProviderQuotaHealth(providers map[string]ModelHealthEntry, provider st
 }
 
 func (s *Store) latestClaudeQuotaHealth(ctx context.Context) (QuotaHealthEntry, bool, error) {
+	return s.latestClaudeTableQuotaHealth(ctx, tableClaudeQuota, providerCClaude, "cclaude")
+}
+
+func (s *Store) latestCCRemoteQuotaHealth(ctx context.Context) (QuotaHealthEntry, bool, error) {
+	return s.latestClaudeTableQuotaHealth(ctx, tableCCRemoteQuota, providerCCRemote, "cc-remote")
+}
+
+func (s *Store) latestClaudeTableQuotaHealth(ctx context.Context, table, provider, label string) (QuotaHealthEntry, bool, error) {
+	tbl, err := validateQuotaTable(table)
+	if err != nil {
+		return QuotaHealthEntry{}, false, err
+	}
 	var captured int64
-	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(ts_ms), 0) FROM claude_quota_snapshots`).Scan(&captured); err != nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(ts_ms), 0) FROM `+tbl).Scan(&captured); err != nil {
 		return QuotaHealthEntry{}, false, err
 	}
 	if captured <= 0 {
@@ -290,7 +310,7 @@ func (s *Store) latestClaudeQuotaHealth(ctx context.Context) (QuotaHealthEntry, 
 	}
 	rows, err := s.db.QueryContext(ctx, `
 SELECT window_key, utilization, resets_at_ms
-FROM claude_quota_snapshots
+FROM `+tbl+`
 WHERE ts_ms = ?`, captured)
 	if err != nil {
 		return QuotaHealthEntry{}, false, err
@@ -321,8 +341,8 @@ WHERE ts_ms = ?`, captured)
 				status = HealthStatusQuotaLow
 			}
 			best = QuotaHealthEntry{
-				Provider:     providerCClaude,
-				Label:        "cclaude",
+				Provider:     provider,
+				Label:        label,
 				Status:       status,
 				QuotaLow:     low,
 				RemainingPct: rem,

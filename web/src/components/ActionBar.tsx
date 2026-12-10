@@ -137,6 +137,7 @@ type ActionBarProps = {
   onClearFileContext?: () => void;
   onToggleLeftSidebar?: () => void;
   onToggleRightSidebar?: () => void;
+  onRestartAgent?: (agentName: string) => void | Promise<void>;
   sidebarsSwapped?: boolean;
   blueRingGestures?: BlueRingGestureConfig;
 };
@@ -431,6 +432,7 @@ export function ActionBar({
   onClearFileContext,
   onToggleLeftSidebar,
   onToggleRightSidebar,
+  onRestartAgent,
   mobileEnterKeySends = false,
   sendShortcut = null,
   sidebarsSwapped = false,
@@ -1969,7 +1971,11 @@ export function ActionBar({
                     fastService={fastService}
                     onFastServiceChange={(nextFastService) => setFastService(nextFastService || "")}
                     onAgentRestart={async (targetAgent) => {
-                      await restartAgent(targetAgent);
+                      if (onRestartAgent) {
+                        await onRestartAgent(targetAgent);
+                      } else {
+                        await restartAgent(targetAgent);
+                      }
                       const items = await fetchAgents(true);
                       setAgents(items);
                     }}

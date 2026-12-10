@@ -160,13 +160,23 @@ func (h *HTTPHandler) handleAgentRestart(w http.ResponseWriter, r *http.Request)
 		respondError(w, http.StatusBadRequest, errInvalidRequest("invalid request body"))
 		return
 	}
-	if err := restartAgent(req.Agent, h.AppContext); err != nil {
+	status, err := restartAgentWithStatus(r.Context(), req.Agent, h.AppContext)
+	if err != nil {
 		respondError(w, http.StatusBadRequest, err)
 		return
 	}
+	name := strings.TrimSpace(status.Name)
+	if name == "" {
+		name = strings.TrimSpace(req.Agent)
+	}
 	respondJSON(w, http.StatusOK, map[string]any{
-		"restarting": true,
-		"agent":      strings.TrimSpace(req.Agent),
+		"restarting":  false,
+		"agent":       name,
+		"ok":          status.Available,
+		"available":   status.Available,
+		"installed":   status.Installed,
+		"model_count": len(status.Models),
+		"error":       strings.TrimSpace(status.Error),
 	})
 }
 
@@ -417,19 +427,50 @@ func switchAgentConfig(req agentConfigSwitchRequest, app *AppContext) (agentConf
 }
 
 func restartAgent(agentName string, app *AppContext) error {
+	_, err := restartAgentWithStatus(context.Background(), agentName, app)
+	return err
+}
+
+func restartAgentWithStatus(ctx context.Context, agentName string, app *AppContext) (agent.Status, error) {
 	agentName = strings.TrimSpace(agentName)
 	if agentName == "" {
-		return errors.New("agent required")
+		return agent.Status{}, errors.New("agent required")
 	}
 	if app == nil || app.GetAgentPool() == nil {
-		return errors.New("agent pool not configured")
+		return agent.Status{}, errors.New("agent pool not configured")
 	}
 	if _, ok := app.GetAgentPool().Config().GetAgent(agentName); !ok {
-		return fmt.Errorf("agent not configured: %s", agentName)
+		return agent.Status{}, fmt.Errorf("agent not configured: %s", agentName)
 	}
 	app.GetAgentPool().KillAgentProcess(agentName, 0)
-	triggerAgentConfigSwitchProbe(app, agentName)
-	return nil
+	prober := app.GetProber()
+	if prober == nil {
+		return agent.Status{
+			Name:      agentName,
+			Installed: true,
+			Available: true,
+		}, nil
+	}
+	if err := prober.ClearProbeSession(agentName); err != nil {
+		log.Printf("[agent-config] clear_probe_session.error agent=%s err=%v", agentName, err)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	status := prober.ProbeOne(probeCtx, agentName)
+	if updated, ok := prober.GetStatus(agentName); ok {
+		status = updated
+	}
+	if strings.TrimSpace(status.Error) == "" {
+		if strings.TrimSpace(status.RuntimeError) != "" {
+			status.Error = strings.TrimSpace(status.RuntimeError)
+		} else if strings.TrimSpace(status.ProbeError) != "" {
+			status.Error = strings.TrimSpace(status.ProbeError)
+		}
+	}
+	return status, nil
 }
 
 func triggerAgentConfigSwitchProbe(app *AppContext, agentName string) {

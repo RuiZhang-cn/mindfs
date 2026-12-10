@@ -2,6 +2,7 @@ import { TaskGroupPanel } from "./components/TaskGroupPanel";
 import { TaskCardText } from "./components/TaskCardText";
 import { AgentSelector } from "./components/AgentSelector";
 import { patchTask, fetchTaskDetail, deleteCachedTask } from "./services/tasks";
+import { createPortal } from "react-dom";
 import React, {
   useCallback,
   useEffect,
@@ -203,6 +204,7 @@ import {
   ProjectAddPopover,
   type ProjectAddMode,
 } from "./components/ProjectAddPopover";
+import { resolveAgentRestartOutcome, extractAgentErrorMessage } from "./services/agents";
 import { fetchAgents, restartAgent, type AgentStatus } from "./services/agents";
 import { fetchCandidates, type CandidateItem } from "./services/candidates";
 import {
@@ -1653,6 +1655,29 @@ export function App({ onGoHome }: AppProps) {
   const taskTemplateActionMenuRef = useRef<HTMLDivElement | null>(null);
   const taskCreateTemplateMenuRef = useRef<HTMLDivElement | null>(null);
   const [availableAgents, setAvailableAgents] = useState<AgentStatus[]>([]);
+  const [agentRestartToast, setAgentRestartToast] = useState<{
+    agent: string;
+    ok: boolean;
+    message: string;
+  } | null>(null);
+  const agentRestartToastTimerRef = useRef<number | null>(null);
+  const showAgentRestartToast = useCallback((next: { agent: string; ok: boolean; message: string }) => {
+    if (agentRestartToastTimerRef.current !== null) {
+      window.clearTimeout(agentRestartToastTimerRef.current);
+    }
+    setAgentRestartToast(next);
+    agentRestartToastTimerRef.current = window.setTimeout(() => {
+      agentRestartToastTimerRef.current = null;
+      setAgentRestartToast((current) => (current === next ? null : current));
+    }, 5500);
+  }, []);
+  useEffect(() => {
+    return () => {
+      if (agentRestartToastTimerRef.current !== null) {
+        window.clearTimeout(agentRestartToastTimerRef.current);
+      }
+    };
+  }, []);
   const [scheduledAgentDialogOpen, setScheduledAgentDialogOpen] = useState(false);
   const [scheduledAgentSession, setScheduledAgentSession] = useState<SessionItem | null>(null);
   const openSessionScheduledTask = (session: SessionItem) => {
@@ -7441,11 +7466,38 @@ export function App({ onGoHome }: AppProps) {
   );
 
   const handleRestartAgent = useCallback(async (agentName: string) => {
-    await restartAgent(agentName);
-    const items = await fetchAgents(true);
-    setAvailableAgents(items);
-    setAgentsVersion((v) => v + 1);
-  }, []);
+    try {
+      const result = await restartAgent(agentName);
+      const items = await fetchAgents(true);
+      setAvailableAgents(items);
+      setAgentsVersion((v) => v + 1);
+      const outcome = resolveAgentRestartOutcome(result);
+      if (outcome.ok) {
+        const msg =
+          outcome.modelCount > 0
+            ? t("agent.restartSuccessWithModels", { name: agentName, count: outcome.modelCount })
+            : t("agent.restartSuccess", { name: agentName });
+        showAgentRestartToast({ agent: agentName, ok: true, message: msg });
+      } else {
+        const msg = t("agent.restartFailedDetail", {
+          name: agentName,
+          error: outcome.errorMessage || t("agentConfig.restartFailed"),
+        });
+        showAgentRestartToast({ agent: agentName, ok: false, message: msg });
+      }
+    } catch (error) {
+      const reason = error instanceof Error ? extractAgentErrorMessage(error.message) : String(error || "");
+      showAgentRestartToast({
+        agent: agentName,
+        ok: false,
+        message: t("agent.restartFailedDetail", {
+          name: agentName,
+          error: reason || t("agentConfig.restartFailed"),
+        }),
+      });
+      throw error;
+    }
+  }, [showAgentRestartToast, t]);
 
   const handleCancelCurrentTurn = useCallback(
     async (sessionKey: string) => {
@@ -15521,6 +15573,7 @@ export function App({ onGoHome }: AppProps) {
               onClearFileContext={handleClearFileContext}
               onToggleLeftSidebar={() => setIsLeftOpen((v) => !v)}
               onToggleRightSidebar={() => setIsRightOpen((v) => !v)}
+              onRestartAgent={handleRestartAgent}
               sidebarsSwapped={sidebarsSwapped}
               blueRingGestures={blueRingGestures}
             />
@@ -15618,6 +15671,55 @@ export function App({ onGoHome }: AppProps) {
         onClose={() => setHandoffPackSession(null)}
         onInsert={handleHandoffPackInsert}
       />
+      {agentRestartToast && typeof document !== "undefined" && document.body
+        ? createPortal(
+            <div
+              role={agentRestartToast.ok ? "status" : "alert"}
+              style={{
+                position: "fixed",
+                top: "16px",
+                right: "16px",
+                zIndex: 10060,
+                maxWidth: "min(90vw, 380px)",
+                display: "flex",
+                alignItems: "flex-start",
+                gap: "10px",
+                padding: "10px 14px",
+                borderRadius: "10px",
+                border: agentRestartToast.ok
+                  ? "1px solid rgba(22, 163, 74, 0.35)"
+                  : "1px solid rgba(220, 38, 38, 0.38)",
+                background: agentRestartToast.ok ? "rgba(240, 253, 244, 0.96)" : "rgba(254, 242, 242, 0.96)",
+                color: agentRestartToast.ok ? "#15803d" : "#b91c1c",
+                boxShadow: "0 10px 28px rgba(15, 23, 42, 0.16)",
+                fontSize: "13px",
+                fontWeight: 500,
+                lineHeight: 1.45,
+                wordBreak: "break-word",
+              }}
+            >
+              <span style={{ flex: 1 }}>{agentRestartToast.message}</span>
+              <button
+                type="button"
+                aria-label={t("common.close")}
+                onClick={() => setAgentRestartToast(null)}
+                style={{
+                  border: "none",
+                  background: "transparent",
+                  color: "inherit",
+                  cursor: "pointer",
+                  fontSize: "14px",
+                  lineHeight: 1,
+                  padding: "0 2px",
+                  opacity: 0.75,
+                }}
+              >
+                ×
+              </button>
+            </div>,
+            document.body,
+          )
+        : null}
       {!isMobile ? <OnboardingTour
         open={onboardingOpen}
         isMobile={isMobile}

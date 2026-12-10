@@ -32,7 +32,12 @@ import { resolveCopyableFilePaths } from "../services/filePathCopy";
 import { restartMindFS } from "../services/agents";
 import { fetchUpdateState } from "../services/update";
 import type { ProjectSessionView } from "../hooks/useProjectSessionView";
-import { fetchAgentCatalog, fetchAgents, type AgentStatus } from "../services/agents";
+import {
+  extractAgentErrorMessage,
+  fetchAgentCatalog,
+  fetchAgents,
+  type AgentStatus,
+} from "../services/agents";
 import {
   createAgentAPIProvider,
   createAgentConfigBackup,
@@ -1143,8 +1148,33 @@ function AgentConfigPopover({
           </div>
         </>
       )}
-      {notice ? <div style={{ ...agentConfigHintStyle, whiteSpace: "pre-line" }}>{notice}</div> : null}
-      {error ? <div style={{ ...agentConfigHintStyle, color: "#dc2626" }}>{error}</div> : null}
+      {notice ? (
+        <div
+          role="status"
+          style={{
+            ...agentConfigHintStyle,
+            color: "#15803d",
+            background: "rgba(22, 163, 74, 0.10)",
+            border: "1px solid rgba(22, 163, 74, 0.22)",
+            whiteSpace: "pre-line",
+          }}
+        >
+          {notice}
+        </div>
+      ) : null}
+      {error ? (
+        <div
+          role="alert"
+          style={{
+            ...agentConfigHintStyle,
+            color: "#dc2626",
+            background: "rgba(220, 38, 38, 0.08)",
+            border: "1px solid rgba(220, 38, 38, 0.22)",
+          }}
+        >
+          {error}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -2475,10 +2505,29 @@ export function FileTree({
     }
     setAgentConfigRestartingAgent(agentName);
     setAgentConfigError("");
+    setAgentConfigNotice("");
     try {
       await onRestartAgent(agentName);
+      const freshAgents = await fetchAgents(true);
+      setAgentConfigAgents(freshAgents.filter((item) => item.installed));
+      const latest = freshAgents.find((item) => item.name === agentName);
+      if (latest && !latest.available) {
+        setAgentConfigError(
+          t("agent.restartFailedDetail", {
+            name: agentName,
+            error: extractAgentErrorMessage(latest.error) || t("agentConfig.restartFailed"),
+          }),
+        );
+      } else {
+        const modelCount = latest?.models?.length ?? 0;
+        setAgentConfigNotice(
+          modelCount > 0
+            ? t("agent.restartSuccessWithModels", { name: agentName, count: modelCount })
+            : t("agent.restartSuccess", { name: agentName }),
+        );
+      }
     } catch (error) {
-      setAgentConfigError(error instanceof Error ? error.message : t("agentConfig.restartFailed"));
+      setAgentConfigError(error instanceof Error ? extractAgentErrorMessage(error.message) : t("agentConfig.restartFailed"));
     } finally {
       setAgentConfigRestartingAgent("");
     }

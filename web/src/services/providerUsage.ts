@@ -496,6 +496,16 @@ export async function refreshClaudeQuota(): Promise<{ started: boolean; in_progr
   });
 }
 
+export async function fetchCCRemoteQuota(query: UsageQuery): Promise<ClaudeQuotaResponse> {
+  return e2eeService.protectedJSON<ClaudeQuotaResponse>(appPath(`/api/llm-usage/cc-remote-quota?${usageRangeParams(query)}`));
+}
+
+export async function refreshCCRemoteQuota(): Promise<{ started: boolean; in_progress: boolean }> {
+  return e2eeService.protectedJSON<{ started: boolean; in_progress: boolean }>(appPath("/api/llm-usage/cc-remote-quota/refresh"), {
+    method: "POST",
+  });
+}
+
 export async function refreshUsage(): Promise<UsageRefreshResult> {
   return e2eeService.protectedJSON<UsageRefreshResult>(appPath("/api/llm-usage/refresh"), { method: "POST" });
 }

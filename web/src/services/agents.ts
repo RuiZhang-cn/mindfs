@@ -213,33 +213,50 @@ export async function fetchAgentCatalog(force = false): Promise<AgentStatus[]> {
   return data.agents;
 }
 
-export type AgentSmokeResult = {
-  ok: boolean;
+export type AgentRestartResult = {
+  restarting: boolean;
   agent: string;
-  version: string;
-  latency_ms: number;
-  model_count: number;
-  recycled_idle_count: number;
-  active_kept_count: number;
-  error: string;
-  stage?: string;
-  results?: AgentSmokeResult[];
+  ok?: boolean;
+  available?: boolean;
+  installed?: boolean;
+  model_count?: number;
+  error?: string;
 };
 
-export async function restartAgent(agent: string): Promise<{ restarting: boolean; agent: string }> {
-  return protectedJSON<{ restarting: boolean; agent: string }>(appPath("/api/agents/restart"), {
+export function extractAgentErrorMessage(raw?: string): string {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) {
+    return "";
+  }
+  try {
+    const parsed = JSON.parse(trimmed) as { message?: unknown };
+    if (typeof parsed.message === "string" && parsed.message.trim()) {
+      return parsed.message.trim();
+    }
+  } catch {
+    // Plain-text error message.
+  }
+  return trimmed;
+}
+
+export function resolveAgentRestartOutcome(result: AgentRestartResult): {
+  ok: boolean;
+  agent: string;
+  modelCount: number;
+  errorMessage: string;
+} {
+  const agent = String(result.agent || "").trim();
+  const ok = result.available !== false && result.ok !== false;
+  const modelCount = Math.max(0, Number(result.model_count || 0));
+  const errorMessage = extractAgentErrorMessage(result.error);
+  return { ok, agent, modelCount, errorMessage };
+}
+
+export async function restartAgent(agent: string): Promise<AgentRestartResult> {
+  return protectedJSON<AgentRestartResult>(appPath("/api/agents/restart"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ agent }),
-  });
-}
-
-export async function smokeAgent(agent?: string): Promise<AgentSmokeResult> {
-  const target = String(agent || "").trim();
-  return protectedJSON<AgentSmokeResult>(appPath("/api/agents/smoke"), {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(target ? { agent: target } : {}),
   });
 }
 

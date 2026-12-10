@@ -42,7 +42,6 @@ type Process struct {
 	mu            sync.RWMutex
 	sessions      map[string]*sessionState // sessionKey -> state
 	sessionsByID  map[string]*sessionState // ACP session id -> state
-	agentInfo     *acp.Implementation
 	capability    CapabilitySnapshot
 	models        *acp.SessionModelState
 	modes         *acp.SessionModeState
@@ -843,9 +842,6 @@ func (p *Process) Initialize(ctx context.Context) error {
 	if raw, err := json.Marshal(resp); err == nil {
 		log.Printf("[agent/acp] initialize.resp.raw agent=%s resp=%s", p.agentLabel(), string(raw))
 	}
-	p.mu.Lock()
-	p.agentInfo = resp.AgentInfo
-	p.mu.Unlock()
 	p.capability = CapabilitySnapshot{
 		PromptSupportsAudio:   resp.AgentCapabilities.PromptCapabilities.Audio,
 		PromptSupportsImage:   resp.AgentCapabilities.PromptCapabilities.Image,
@@ -1367,19 +1363,6 @@ func (p *Process) ProcessID() int {
 // Capability returns agent capabilities reported by initialize response.
 func (p *Process) Capability() CapabilitySnapshot {
 	return p.capability
-}
-
-// AgentVersion returns the agent version reported in the ACP initialize response.
-func (p *Process) AgentVersion() string {
-	if p == nil {
-		return ""
-	}
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	if p.agentInfo == nil {
-		return ""
-	}
-	return strings.TrimSpace(p.agentInfo.Version)
 }
 
 func (p *Process) ConfigOptions() []acp.SessionConfigOption {

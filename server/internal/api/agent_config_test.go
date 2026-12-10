@@ -1,10 +1,14 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"mindfs/server/internal/agent"
 	"mindfs/server/internal/testutil"
@@ -206,4 +210,61 @@ func writeJSON(t *testing.T, path string, value any) {
 	if err := os.WriteFile(path, payload, 0o644); err != nil {
 		t.Fatalf("write %s: %v", path, err)
 	}
+}
+
+func TestHandleAgentRestartReturnsSynchronousProbeStatus(t *testing.T) {
+	home := t.TempDir()
+	testutil.IsolateUserDirs(t, home)
+
+	cfg := agent.Config{
+		Agents: []agent.Definition{
+			{
+				Name:     "missing-cli",
+				Command:  "definitely-missing-agent-binary-xyz",
+				Protocol: agent.ProtocolACP,
+			},
+		},
+	}
+	pool := agent.NewPool(cfg)
+	defer pool.CloseAll()
+	prober := agent.NewProber(&cfg, pool, time.Minute)
+	handler := (&HTTPHandler{
+		AppContext: &AppContext{
+			Agents: pool,
+			Prober: prober,
+		},
+	}).Routes()
+
+	t.Run("missing binary reports failure details synchronously", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/agents/restart", bytes.NewBufferString(`{"agent":"missing-cli"}`))
+		resp := httptest.NewRecorder()
+		handler.ServeHTTP(resp, req)
+		if resp.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body=%s", resp.Code, resp.Body.String())
+		}
+		var out struct {
+			Restarting bool   `json:"restarting"`
+			Agent      string `json:"agent"`
+			OK         bool   `json:"ok"`
+			Available  bool   `json:"available"`
+			Installed  bool   `json:"installed"`
+			ModelCount int    `json:"model_count"`
+			Error      string `json:"error"`
+		}
+		if err := json.Unmarshal(resp.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		if out.Restarting || out.Agent != "missing-cli" || out.OK || out.Available || out.Installed || out.Error == "" {
+			t.Fatalf("unexpected restart status payload: %+v", out)
+		}
+	})
+
+	t.Run("unconfigured agent returns 400", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/agents/restart", bytes.NewBufferString(`{"agent":"unknown"}`))
+		resp := httptest.NewRecorder()
+		handler.ServeHTTP(resp, req)
+		if resp.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400", resp.Code)
+		}
+	})
 }

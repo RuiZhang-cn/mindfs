@@ -2,12 +2,18 @@ package llmstat
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
 	"time"
+)
+
+const (
+	tableClaudeQuota   = "claude_quota_snapshots"
+	tableCCRemoteQuota = "cc_remote_quota_snapshots"
 )
 
 // claudeQuotaAutoInterval spaces background captures. One capture queries
@@ -121,26 +127,43 @@ func runClaudeQuotaScript(ctx context.Context, script string) (ClaudeQuotaCaptur
 
 // InsertClaudeQuotaSnapshot stores one capture, one row per window.
 func (s *Store) InsertClaudeQuotaSnapshot(ctx context.Context, capture ClaudeQuotaCapture) error {
-	if s == nil || s.db == nil || len(capture.Windows) == 0 {
+	if s == nil {
 		return nil
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	return insertQuotaSnapshotRows(ctx, s.db, tableClaudeQuota, capture)
+}
+
+func validateQuotaTable(table string) (string, error) {
+	switch table {
+	case tableClaudeQuota, tableCCRemoteQuota:
+		return table, nil
+	default:
+		return "", fmt.Errorf("invalid quota table: %q", table)
+	}
+}
+
+func insertQuotaSnapshotRows(ctx context.Context, db *sql.DB, table string, capture ClaudeQuotaCapture) error {
+	if db == nil || len(capture.Windows) == 0 {
+		return nil
+	}
+	tbl, err := validateQuotaTable(table)
+	if err != nil {
+		return err
+	}
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 	plan := strings.TrimSpace(capture.Plan)
 	tier := strings.TrimSpace(capture.Tier)
+	stmt := `INSERT INTO ` + tbl + ` (ts_ms, window_key, utilization, resets_at_ms, plan, tier) VALUES (?, ?, ?, ?, ?, ?)`
 	for _, w := range capture.Windows {
 		key := strings.TrimSpace(w.Key)
 		if key == "" {
 			continue
 		}
-		if _, err := tx.ExecContext(ctx, `
-INSERT INTO claude_quota_snapshots (ts_ms, window_key, utilization, resets_at_ms, plan, tier)
-VALUES (?, ?, ?, ?, ?, ?)`,
-			capture.CapturedAtMS, key, w.Utilization, w.ResetsAtMS, plan, tier,
-		); err != nil {
+		if _, err := tx.ExecContext(ctx, stmt, capture.CapturedAtMS, key, w.Utilization, w.ResetsAtMS, plan, tier); err != nil {
 			return err
 		}
 	}
@@ -189,13 +212,21 @@ func (s *Store) ClaudeQuota(ctx context.Context, f Filter) (ClaudeQuotaResponse,
 	}
 	s.quotaMu.Unlock()
 
-	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(ts_ms), 0) FROM claude_quota_snapshots`).Scan(&resp.CapturedAt); err != nil {
+	return loadQuotaResponse(ctx, s.db, tableClaudeQuota, resp, from, to)
+}
+
+func loadQuotaResponse(ctx context.Context, db *sql.DB, table string, resp ClaudeQuotaResponse, from, to time.Time) (ClaudeQuotaResponse, error) {
+	tbl, err := validateQuotaTable(table)
+	if err != nil {
+		return ClaudeQuotaResponse{}, err
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COALESCE(MAX(ts_ms), 0) FROM `+tbl).Scan(&resp.CapturedAt); err != nil {
 		return ClaudeQuotaResponse{}, err
 	}
 	if resp.CapturedAt > 0 {
-		rows, err := s.db.QueryContext(ctx, `
+		rows, err := db.QueryContext(ctx, `
 SELECT window_key, utilization, resets_at_ms, plan, tier
-FROM claude_quota_snapshots
+FROM `+tbl+`
 WHERE ts_ms = ?
 ORDER BY CASE window_key WHEN 'five_hour' THEN 0 WHEN 'seven_day' THEN 1 ELSE 2 END, window_key`, resp.CapturedAt)
 		if err != nil {
@@ -216,9 +247,9 @@ ORDER BY CASE window_key WHEN 'five_hour' THEN 0 WHEN 'seven_day' THEN 1 ELSE 2 
 		}
 	}
 
-	hist, err := s.db.QueryContext(ctx, `
+	hist, err := db.QueryContext(ctx, `
 SELECT ts_ms, window_key, utilization
-FROM claude_quota_snapshots
+FROM `+tbl+`
 WHERE ts_ms >= ? AND ts_ms < ? AND window_key IN ('five_hour', 'seven_day')
 ORDER BY ts_ms ASC`, from.UnixMilli(), to.UnixMilli())
 	if err != nil {
